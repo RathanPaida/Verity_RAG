@@ -64,7 +64,7 @@ details.filters[open] > div, details.filters[open] > label { margin-top: 6px; }
 .badge { display: inline-block; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: 2px 8px; border-radius: 6px; }
 .badge.answered, .badge.ok { background: var(--ok-weak); color: var(--ok); }
 .badge.insufficient_evidence, .badge.warn { background: var(--warn-weak); color: var(--warn); }
-.badge.out_of_scope, .badge.bad { background: var(--bad-weak); color: var(--bad); }
+.badge.out_of_scope, .badge.bad, .badge.error { background: var(--bad-weak); color: var(--bad); }
 .badge.info { background: var(--accent-weak); color: var(--accent); }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 12px 0; }

@@ -2,6 +2,8 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.conftest import wait_for_job
+from verity import jobs
 from verity.api import main
 
 
@@ -32,8 +34,12 @@ def test_sources_chunks_and_search(client):
 def test_upload_creates_new_version(client, tmp_path):
     md = "---\ntitle: Repo\nkind: repo\n---\n# Repo\n\nCoverage is now 70% after the Q4 push.\n"
     r = client.post("/ingest", data={"engagement_id": "acme-payments"},
-                    files=[("files", ("repo-summary.md", md.encode(), "text/markdown"))]).json()
-    assert r["results"][0]["source_id"] == "acme-payments:repo-summary@v2" and r["results"][0]["status"] == "updated"
+                    files=[("files", ("repo-summary.md", md.encode(), "text/markdown"))])
+    assert r.status_code == 202
+    res = wait_for_job(client, r.json())["result"]["results"][0]
+    assert res["source_id"] == "acme-payments:repo-summary@v2" and res["status"] == "updated"
+    new = client.get("/sources/acme-payments:repo-summary@v2").json()
+    assert new["status"] == "active" and new["uri"] == "upload://repo-summary.md"  # not the staging path
     old = client.get("/sources/acme-payments:repo-summary@v1").json()
     assert old["status"] == "superseded"
     bad = client.post("/ingest", data={"engagement_id": "acme-payments"},
@@ -55,7 +61,7 @@ def test_ask_cache_metrics_and_run(client):
     m = client.get("/metrics", params={"engagement_id": "acme-payments"}).json()
     assert m["runs"] == 2 and m["latency_ms"]["p95"] is not None
     assert {"supervisor", "researcher", "verifier"} <= {n["_id"] for n in m["nodes"]}
-    run = client.get(f"/runs/{first['run_id']}").json()
+    run = client.get(f"/runs/{first['run_id']}", params={"engagement_id": "acme-payments"}).json()
     assert run["citations"] and run["totals"]["tool_calls"] >= 1
 
 
@@ -68,12 +74,17 @@ def test_eval_endpoint(client):
 
 
 def test_gcs_event_routing(client, monkeypatch):
-    seen = {}
-    monkeypatch.setattr(main, "ingest_path", lambda p, e: seen.update(path=p, eng=e) or [])
-    ok = client.post("/events/gcs", headers={"ce-type": "google.cloud.storage.object.v1.finalized"},
-                     json={"bucket": "verity-raw", "name": "acme-payments/new-postmortem.md"})
-    assert ok.status_code == 200 and seen == {"path": "gs://verity-raw/acme-payments/new-postmortem.md",
-                                              "eng": "acme-payments"}
+    seen = []
+    monkeypatch.setattr(jobs, "ingest_path", lambda p, e, origin=None: seen.append((p, e)) or [])
+    head = {"ce-type": "google.cloud.storage.object.v1.finalized", "ce-id": "event-1"}
+    event = {"bucket": "verity-raw", "name": "acme-payments/new-postmortem.md"}
+    first = client.post("/events/gcs", headers=head, json=event)
+    again = client.post("/events/gcs", headers=head, json=event)  # Eventarc delivers at least once
+    assert first.status_code == 200 and again.json() == first.json()
+    wait_for_job(client, {"status_url": f"/jobs/{first.json()['job_id']}?engagement_id=acme-payments"})
+    assert seen == [("gs://verity-raw/acme-payments/new-postmortem.md", "acme-payments")]
+    for name in ("no-folder.md", "_staging/x.md", "acme-payments/binary.exe"):
+        assert "skipped" in client.post("/events/gcs", headers=head, json={**event, "name": name}).json()
     assert client.post("/events/gcs", json={}).status_code == 400
 
 

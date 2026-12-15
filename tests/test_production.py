@@ -6,7 +6,7 @@ import logging
 import pytest
 from fastapi.testclient import TestClient
 
-from verity.api import main
+from verity.api import main, routes
 from verity.config import Settings, settings
 from verity.llm import gateway
 from verity.llm.providers import Completion, Provider
@@ -62,7 +62,7 @@ def test_unhandled_errors_do_not_leak_internals(client, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("secret connection string mongodb+srv://u:p@x")
 
-    monkeypatch.setattr(main.service, "ask", boom)
+    monkeypatch.setattr(routes.service, "ask", boom)
     r = client.post("/ask", json={"engagement_id": "acme-payments", "question": "anything at all?"})
     assert r.status_code == 500 and r.json()["detail"] == "internal error" and r.json()["request_id"]
     assert "mongodb" not in r.text
@@ -72,7 +72,7 @@ def test_llm_errors_map_to_502(client, monkeypatch):
     def down(*a, **k):
         raise gateway.LLMError("all models unavailable")
 
-    monkeypatch.setattr(main.service, "ask", down)
+    monkeypatch.setattr(routes.service, "ask", down)
     r = client.post("/ask", json={"engagement_id": "acme-payments", "question": "anything at all?"})
     assert r.status_code == 502 and "retry" in r.json()["detail"]
 

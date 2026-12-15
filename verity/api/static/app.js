@@ -16,13 +16,61 @@ const eng = () => $("#engagement").value.trim();
 function store(k, v) { try { v === undefined ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} }
 function load(k) { try { return localStorage.getItem(k); } catch { return null; } }
 
+// With an API key every request carries it; behind Identity-Aware Proxy the browser's session cookie is enough.
+const authHeaders = () => ($("#apiKey").value ? { "X-API-Key": $("#apiKey").value } : {});
+const engQuery = () => `engagement_id=${encodeURIComponent(eng())}`;
+
 async function api(path, opts = {}) {
-  const headers = { ...(opts.body instanceof FormData ? {} : { "Content-Type": "application/json" }), "X-API-Key": $("#apiKey").value };
+  const headers = { ...(opts.body instanceof FormData ? {} : { "Content-Type": "application/json" }), ...authHeaders() };
   const res = await fetch(path, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail || res.statusText));
   return body;
 }
+
+// ---------------------------------------------------------------- background jobs
+// A repeated submit (double click, flaky network) with the same key returns the same job instead of a second run.
+const newKey = () => `${Date.now()}-${[...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Reads the job's server-sent events. fetch() instead of EventSource, which cannot send the API key header.
+async function streamEvents(url, lastId, onEvent) {
+  const res = await fetch(url, { headers: { ...authHeaders(), "Last-Event-ID": String(lastId) } });
+  if (!res.ok) throw new Error(`progress stream: HTTP ${res.status}`);
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buffer += value;
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop();
+    for (const block of blocks) {
+      const field = (name) => block.split("\n").find((l) => l.startsWith(`${name}: `))?.slice(name.length + 2);
+      if (field("data")) onEvent(field("event"), JSON.parse(field("data")), Number(field("id") || 0));
+    }
+  }
+}
+
+// Resolves with the job's result. The job runs on the server whatever happens to this page or its connection.
+async function followJob(links, onStep) {
+  let last = 0, finished = false, failures = 0;
+  while (!finished) {
+    try {
+      await streamEvents(links.events_url, last, (type, data, id) => {
+        failures = 0;
+        if (type === "done") finished = true; else { last = id; onStep(data); }
+      });
+    } catch (e) {
+      if (++failures > 5) throw e;
+    }
+    if (!finished) await sleep(1000 * failures + 300);
+  }
+  const job = await api(links.status_url);
+  if (job.status !== "succeeded") throw new Error(job.error || "the job failed");
+  return job.result;
+}
+
 const fmt = {
   ms: (v) => v == null ? "–" : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`,
   usd: (v) => v == null ? "–" : `$${v < 0.01 ? v.toFixed(4) : v.toFixed(3)}`,
@@ -91,10 +139,20 @@ async function ask(e) {
   if ($("#dateFrom").value) filters.date_from = $("#dateFrom").value + "T00:00:00Z";
   if ($("#dateTo").value) filters.date_to = $("#dateTo").value + "T23:59:59Z";
   $("#askBtn").disabled = true;
-  $("#result").innerHTML = spinner("Supervisor planning → researchers searching → analyst → verifier → writer…");
+  const steps = [];
+  const showSteps = () => {
+    $("#result").innerHTML = `<div class="card"><b>Agents at work</b><ol class="steps">${steps.map((x) =>
+      `<li>${x.ms == null ? '<span class="spinner"></span>' : "✓"} <code>${esc(x.step)}</code> ${x.ms == null ? "" : `<span class="muted">${fmt.ms(x.ms)}</span>`}</li>`).join("")
+      || '<li><span class="spinner"></span> waiting for a worker</li>'}</ol></div>`;
+  };
+  showSteps();
   try {
-    const r = await api("/ask", { method: "POST", body: JSON.stringify({ engagement_id: eng(), question, filters: Object.keys(filters).length ? filters : null, use_cache: $("#useCache").checked }) });
-    renderResult(r);
+    const job = await api("/jobs/ask", { method: "POST", headers: { "Idempotency-Key": newKey() }, body: JSON.stringify({ engagement_id: eng(), question, filters: Object.keys(filters).length ? filters : null, use_cache: $("#useCache").checked }) });
+    renderResult(await followJob(job, (e) => {
+      if (e.type === "start") steps.push({ step: e.step });
+      else { const open = steps.find((x) => x.step === e.step && x.ms == null); if (open) open.ms = e.ms; }
+      showSteps();
+    }));
   } catch (err) { $("#result").innerHTML = errBox(err); }
   finally { $("#askBtn").disabled = false; }
 }
@@ -111,6 +169,7 @@ function renderResult(r) {
     `<li><span class="badge info">${esc(mm.type)}</span> ${esc(mm.content)}</li>`).join("")}</ul></div>` : "";
 
   $("#result").innerHTML = `
+    ${r.error ? errBox(r.error) : ""}
     <div class="row wrap"><span class="badge ${esc(r.status)}">${esc((r.status || "").replace(/_/g, " "))}</span>${cache}
       <span class="muted small">run <code>${esc(r.run_id)}</code> · retrieval ${esc(JSON.stringify(r.retrieval_backends))}</span></div>
     <div class="tiles">${tile("latency", fmt.ms(m.latency_ms))}${tile("LLM calls", fmt.n(m.llm_calls))}${tile("tokens in / out", `${fmt.n(m.tokens_in)} / ${fmt.n(m.tokens_out)}`)}
@@ -212,7 +271,12 @@ async function upload(e) {
   [...files].forEach((f) => fd.append("files", f));
   $("#uploadResult").innerHTML = spinner("chunking, redacting, embedding, indexing…");
   try {
-    const r = await api("/ingest", { method: "POST", body: fd });
+    const done = [];
+    const job = await api("/ingest", { method: "POST", headers: { "Idempotency-Key": newKey() }, body: fd });
+    const r = await followJob(job, (e) => {
+      if (e.type === "end") done.push(e.step);
+      $("#uploadResult").innerHTML = spinner(`${done.length ? `done: ${done.length} · ` : ""}${e.step}`);
+    });
     $("#uploadResult").innerHTML = `<div class="callout info">${r.results.map((x) => `<div><code>${esc(x.source_id)}</code> - ${esc(x.status)}, ${x.chunks} chunks${x.privacy_findings?.length ? ` · redacted: ${x.privacy_findings.join(", ")}` : ""}</div>`).join("")}</div>`;
     $("#files").value = "";
     loadSources(); loadEngagements();
@@ -270,7 +334,7 @@ async function loadRuns() {
   } catch (e) { $("#metricTiles").innerHTML = errBox(e); }
 }
 async function openRun(id) {
-  const r = await api(`/runs/${encodeURIComponent(id)}`);
+  const r = await api(`/runs/${encodeURIComponent(id)}?${engQuery()}`);
   renderResult({ ...r, run_id: r._id, metrics: r.totals, evidence_count: (r.citations || []).length, memories_used: [] });
   $("#question").value = r.question;
   show("ask");
@@ -315,6 +379,15 @@ async function loadEvalHistory() {
 async function loadEngagements() {
   try { $("#engList").innerHTML = (await api("/engagements")).map((e) => `<option value="${esc(e)}">`).join(""); } catch {}
 }
+async function loadCaller() {
+  try {
+    const me = await api("/me");
+    $("#user").textContent = me.user;
+    $("#user").classList.remove("hidden");
+    $("#engList").innerHTML = me.engagements.map((e) => `<option value="${esc(e)}">`).join("");
+    if (me.engagements.length && !me.engagements.includes(eng())) $("#engagement").value = me.engagements[0];
+  } catch { $("#user").classList.add("hidden"); }
+}
 
 function wire() {
   $$("#nav button").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
@@ -341,11 +414,15 @@ function wire() {
       else if (t.dataset.source) openSource(t.dataset.source);
       else if (t.dataset.run) await openRun(t.dataset.run);
       else if (t.dataset.chunk) await openChunk(t.dataset.chunk);
-      else if (t.dataset.forget) { await api(`/memories/${t.dataset.forget}`, { method: "DELETE" }); loadMemories(); }
+      else if (t.dataset.forget) { await api(`/memories/${t.dataset.forget}?${engQuery()}`, { method: "DELETE" }); loadMemories(); }
     } catch (err) { alert(err.message); }
   });
   $("#engagement").addEventListener("change", () => { store("verity.engagement", eng()); show(load("verity.view") || "ask"); });
-  $("#apiKey").addEventListener("change", () => store("verity.key", $("#apiKey").value || undefined));
+  $("#apiKey").addEventListener("change", async () => {
+    store("verity.key", $("#apiKey").value || undefined);
+    await loadCaller();
+    show(load("verity.view") || "ask");
+  });
 }
 
 async function boot() {
@@ -355,10 +432,12 @@ async function boot() {
   try {
     const h = await api("/health");
     $("#health").textContent = `${h.llm} · ${h.embeddings} embeddings · ${h.mongo}`;
-    $("#keyWrap").classList.toggle("hidden", !h.auth);
+    $("#keyWrap").classList.toggle("hidden", h.auth !== "api_key");
+    $("#evalForm").classList.toggle("hidden", !h.eval_api);
+    $("#evalOff").classList.toggle("hidden", h.eval_api);
     if (!load("verity.engagement") && h.demo_engagement) $("#engagement").value = h.demo_engagement;
   } catch { $("#health").textContent = "backend offline"; }
-  loadEngagements();
+  await loadCaller();
   show(load("verity.view") || "ask");
 }
 boot();
