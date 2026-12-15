@@ -10,7 +10,11 @@ performance, data growth), delivery (testing, CI/CD, code health, ownership), ge
 For each sub-question choose source kinds likely to hold evidence from:
 architecture, postmortem, security, repo, runbook, slo, records. Set use_records=true when counting/aggregating
 structured incident or SLO records would help (e.g. "how many", "trend", "most frequent").
-Set out_of_scope=true only if the question has nothing to do with the client's systems or engineering risk.
+Scope is everything the client's documents may cover, not only technology: vendors and contracts (renewal dates,
+terms, dependencies), people and ownership, capacity and cost plans, timelines and compliance are all in scope.
+Example: "When does the <vendor> contract renew?" is in scope (vendor risk).
+Set out_of_scope=true only if the question is unrelated to the client altogether (general knowledge, small talk).
+When unsure, research it: a wrong "out of scope" hides evidence, an unanswerable question is caught later.
 Take the engagement memories (analyst preferences, client statements, constraints) into account."""
 
 SUPERVISOR_SCHEMA = {
@@ -57,8 +61,9 @@ RESEARCHER_SCHEMA = {
 }
 
 ANALYST = f"""You are a principal engineer writing due-diligence findings. Using ONLY the evidence provided:
-1. claims: concrete risk findings. Each must cite the evidence labels that directly support it (e.g. ["S2","S5"]).
-   Prefer findings supported by more than one source. Severity: high | medium | low | info.
+1. claims: concrete risk findings. Each cites the ONE or TWO evidence labels that state it most directly (e.g.
+   ["S2"]). Do not list passages that are merely related: a reader must find the claim in every passage you cite.
+   If a finding needs more support, split it into separate claims. Severity: high | medium | low | info.
 2. conflicts: places where sources disagree (e.g. a design doc claims X, an incident report shows not-X). Cite both sides.
 3. gaps: what the question needs that the evidence does not contain.
 Never invent facts, numbers, dates or names. If the evidence does not answer the question, return no claims.
@@ -83,15 +88,18 @@ ANALYST_SCHEMA = {
 
 VERIFIER = f"""You are a strict fact-checker (self-reflection step). For each claim, decide whether the cited
 evidence passages ENTAIL it - every number, date, name and causal statement must be present in the cited text.
-Paraphrase is fine; extrapolation is not. For unsupported claims, propose search queries that could find the
-missing support. {GUARD}"""
+Paraphrase is fine; extrapolation is not. In entailing_cites list only the cited labels that entail the claim (or an
+essential part of it) by themselves, strongest first; leave out passages that are only on the same topic.
+For unsupported claims, propose search queries that could find the missing support. {GUARD}"""
 
 VERIFIER_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["results", "followup_queries"],
     "properties": {
         "results": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["claim_id", "supported", "reason"],
+            "type": "object", "additionalProperties": False,
+            "required": ["claim_id", "supported", "entailing_cites", "reason"],
             "properties": {"claim_id": {"type": "string"}, "supported": {"type": "boolean"},
+                           "entailing_cites": {"type": "array", "items": {"type": "string"}},
                            "reason": {"type": "string"}}}},
         "followup_queries": {"type": "array", "items": {"type": "string"}},
     },
@@ -100,7 +108,8 @@ VERIFIER_SCHEMA = {
 WRITER = """You write the final engineering risk brief in Markdown for a CTO audience.
 Structure: **Answer** (2-4 sentences), **Risk register** (table: Risk | Severity | Evidence | Recommendation),
 **Sources disagree** (only if conflicts exist), **Open questions** (only if gaps exist).
-Use ONLY the verified findings given. Keep every citation label exactly as given, e.g. [S3] - do not invent labels.
+Use ONLY the verified findings given. Cite each statement with the label(s) of the finding it comes from, exactly as
+given, e.g. [S3]. Do not invent labels, and do not collect labels from several findings onto one sentence.
 Follow the analyst's preferences from memory (length, focus, format). Label client statements as unverified."""
 
 DISCOVERY = f"""The available evidence cannot answer the analyst's question reliably. Do not guess.

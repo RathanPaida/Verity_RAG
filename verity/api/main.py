@@ -335,5 +335,7 @@ def memories(engagement_id: str, status: str = "active"):
 def delete_memory(memory_id: str):
     if not ObjectId.is_valid(memory_id):
         raise HTTPException(400, "invalid memory id")
-    memory.forget(memory_id)
+    doc = db.memories().find_one({"_id": ObjectId(memory_id)}, {"engagement_id": 1})
+    if doc:
+        memory.forget(doc["engagement_id"], memory_id)
     return {"deleted": memory_id}

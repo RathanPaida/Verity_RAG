@@ -1,8 +1,11 @@
 """Agent nodes. Each node: traced span -> LLM via gateway (with an offline heuristic fallback) -> state update."""
 from __future__ import annotations
 
+import contextvars
 import json
+import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import wraps
 from typing import Any
@@ -16,6 +19,8 @@ from ..retrieval.hybrid import Filters, Hit, corpus_idf, expand_context, hybrid_
 from ..retrieval.structured import SpecError, query_records, record_schema
 from . import prompts as P
 from .state import VerityState
+
+log = logging.getLogger("verity.agents")
 
 FAKE_ANSWERABLE_COVERAGE = 0.36  # offline (LLM_PROVIDER=fake) only; real runs let the LLM judge answerability
 
@@ -103,16 +108,34 @@ def supervisor(state: VerityState):
     plan = [{"id": f"Q{i}", "question": s["question"], "specialist": s["specialist"],
              "kinds": s.get("kinds") or None, "use_records": s.get("use_records", False)}
             for i, s in enumerate(out["subquestions"][:settings.max_subquestions], 1)]
-    return {"plan": plan or fallback()["subquestions"], "out_of_scope": out["out_of_scope"]}
+    if not plan:
+        plan = [{"id": "Q1", "specialist": "general", "kinds": None, "use_records": False, "question": q}]
+    return {"plan": plan, "out_of_scope": out["out_of_scope"] and not _sources_mention(state)}
 
 
-def _react(sub: Any, state: VerityState, labels_used: int, fields: list[str]) -> tuple[dict, list[dict]]:
-    """ReAct loop for one sub-question. Returns (new evidence by label, tool log)."""
+def _sources_mention(state: VerityState) -> bool:
+    """Second opinion on an "out of scope" verdict, from the corpus instead of the model: when the best passages
+    contain most of the question's informative words, the documents do cover it, so it gets researched.
+    (tem03: "When does the NorthPay contract renew?" was refused although a source states the date.)"""
+    hits = hybrid_search(state["question"], _filters(state), k=3)
+    if not hits:
+        return False
+    idf = corpus_idf(state["engagement_id"])
+    best = max(informative_coverage(state["question"], f"{h.title} {h.text}", idf) for h in hits)
+    if best >= settings.scope_override_coverage:
+        log.info("out-of-scope verdict overridden: sources cover %.0f%% of the question", best * 100)
+        return True
+    return False
+
+
+def _react(sub: Any, state: VerityState, fields: list[str]) -> tuple[dict, list[dict]]:
+    """ReAct loop for one sub-question. Returns (new evidence by label, tool log). Labels are local to this loop
+    (S1, S2, ...); `researcher` renumbers them when it merges the loops."""
     evidence: dict[str, dict] = {}
     known_chunks = {e["chunk_id"] for e in (state.get("evidence") or {}).values() if e.get("chunk_id")}
     log: list[dict] = []
     observations: list[str] = []
-    next_label = labels_used + 1
+    next_label = 1
     schema_desc = _record_schema(state["engagement_id"]) if fields else "none"
 
     def add_hits(hits: list[Hit]) -> list[str]:
@@ -156,7 +179,7 @@ def _react(sub: Any, state: VerityState, labels_used: int, fields: list[str]) ->
                     hits = hybrid_search(act["query"] or sub["question"], _filters(state, act.get("kinds") or None),
                                          k=5)
                     labs = add_hits(hits)
-                    obs = "; ".join(f"{e} {evidence[e]['source_id']} {' > '.join(evidence[e]['section_path'])}: "
+                    obs = "; ".join(f"{e} {evidence[e]['chunk_id']} {' > '.join(evidence[e]['section_path'])}: "
                                     f"{evidence[e]['text'][:160]!r}" for e in labs) or "no new results"
                     s.record_tool(action, {"query": act["query"], "kinds": act.get("kinds")}, len(hits))
                 elif action == "query_records":
@@ -182,8 +205,13 @@ def _react(sub: Any, state: VerityState, labels_used: int, fields: list[str]) ->
                            if res["rows"] else
                            f"0 rows for spec {json.dumps(spec)} - check values against the field list: {schema_desc}")
                     s.record_tool(action, spec, len(res["rows"]))
+                elif action == "expand_context" and act["chunk_id"] not in known_chunks:
+                    # The ID is model output, and a document can tell the model to ask for any ID it likes. Only
+                    # passages this run already retrieved can be expanded.
+                    obs = "unknown chunk_id - use one exactly as shown in an earlier observation"
+                    s.record_tool(action, {"chunk_id": act["chunk_id"], "rejected": True}, 0)
                 elif action == "expand_context":
-                    labs = add_hits(expand_context(act["chunk_id"]))
+                    labs = add_hits(expand_context(state["engagement_id"], act["chunk_id"]))
                     obs = (f"expanded {act['chunk_id']}: added {labs}" if labs else
                            "no new passages - neighbours are already in the evidence; "
                            "search a different angle or finish")
@@ -204,15 +232,50 @@ def researcher(state: VerityState):
     subs = ([{"id": f"G{i}", "question": g, "specialist": "general", "kinds": None, "use_records": False}
              for i, g in enumerate(gap, 1)] if gap else state["plan"])
     fields = _record_fields(state["engagement_id"])
-    all_ev: dict[str, dict] = {}
-    all_log: list[dict] = []
-    used = len(state.get("evidence") or {})
-    for sub in subs:
-        ev, log = _react(sub, {**state, "evidence": {**(state.get("evidence") or {}), **all_ev}},
-                         used + len(all_ev), fields)
-        all_ev.update(ev)
-        all_log.extend(log)
-    return {"evidence": all_ev, "tool_log": all_log, "gap_queries": []}
+    prior = state.get("evidence") or {}
+
+    # Sub-questions are independent, so their loops run concurrently: the node takes as long as the slowest one
+    # instead of the sum. Each thread gets a copy of the context (tracing run, parent span, deadline).
+    workers = max(1, min(settings.research_parallelism, len(subs)))
+    with ThreadPoolExecutor(workers, thread_name_prefix="research") as pool:
+        futures = [pool.submit(contextvars.copy_context().run, _react, sub, state, fields) for sub in subs]
+        results = [f.result() for f in futures]  # plan order, not completion order: labels stay deterministic
+    evidence, tool_log = _merge_research(results, prior)
+    return {"evidence": evidence, "tool_log": tool_log, "gap_queries": []}
+
+
+def _merge_research(results: list[tuple[dict, list[dict]]], prior: dict[str, dict]) -> tuple[dict, list[dict]]:
+    """Combine the loops' evidence into one label space. A passage found by several loops keeps one label."""
+    evidence: dict[str, dict] = {}
+    label_of = {e["chunk_id"]: lab for lab, e in prior.items() if e.get("chunk_id")}
+    tool_log: list[dict] = []
+    n = len(prior)
+    for found, steps in results:
+        final: dict[str, str] = {}
+        for lab, e in found.items():
+            chunk = e.get("chunk_id")
+            if chunk and chunk in label_of:
+                final[lab] = label_of[chunk]
+                continue
+            n += 1
+            final[lab] = f"S{n}"
+            evidence[final[lab]] = {**e, "label": final[lab]}
+            if chunk:
+                label_of[chunk] = final[lab]
+        for step in steps:
+            tool_log.append({**step, "observation": _relabel(step["observation"], final)})
+    return evidence, tool_log
+
+
+# Evidence labels in an observation: "S1 acme:doc@v1#4 ...", "S2 aggregate for spec ...", "added ['S3']".
+# Anything else that looks like a label ("S3 bucket") is text from a passage and must stay as it is.
+_LABEL = re.compile(r"\bS\d+(?= [\w-]+:[^\s@]+@v\d+#\d+| aggregate for spec)|(?<=')S\d+(?=')")
+
+
+def _relabel(observation: str, final: dict[str, str]) -> str:
+    def name(m: re.Match) -> str:
+        return final.get(m.group(0), m.group(0))
+    return _LABEL.sub(name, observation)
 
 
 @traced("analyst")
@@ -256,9 +319,11 @@ def verifier(state: VerityState):
     def fallback():
         res = []
         for c in claims:
-            cited = " ".join(ev[x]["text"] for x in c["cites"] if x in ev)
-            ok = bool(c["cites"]) and _coverage(c["text"], cited) >= 0.6
-            res.append({"claim_id": c["id"], "supported": ok, "reason": "lexical overlap check"})
+            texts = {x: ev[x]["text"] for x in c["cites"] if x in ev}
+            ok = bool(texts) and _coverage(c["text"], " ".join(texts.values())) >= 0.6
+            strongest = sorted(texts, key=lambda x: -_coverage(c["text"], texts[x]))
+            res.append({"claim_id": c["id"], "supported": ok, "reason": "lexical overlap check",
+                        "entailing_cites": [x for x in strongest if _coverage(c["text"], texts[x]) >= 0.5]})
         return {"results": res, "followup_queries": []}
 
     if claims:
@@ -270,7 +335,9 @@ def verifier(state: VerityState):
 
     supported_ids = {r["claim_id"] for r in out["results"] if r["supported"]}
     unsupported = [c for c in claims if c["id"] not in supported_ids or not c["cites"]]
-    kept = [c for c in claims if c["id"] in supported_ids and c["cites"]]
+    entailing = {r["claim_id"]: r.get("entailing_cites") or [] for r in out["results"]}
+    kept = [{**c, "cites": _prune_cites(c["cites"], entailing.get(c["id"], []))}
+            for c in claims if c["id"] in supported_ids and c["cites"]]
     retries = state.get("retries", 0)
     followups = out["followup_queries"] or [c["text"] for c in unsupported]
 
@@ -289,6 +356,13 @@ def verifier(state: VerityState):
     }
 
 
+def _prune_cites(cites: list[str], entailing: list[str]) -> list[str]:
+    """Keep the passages the verifier says entail the claim, strongest first, at most MAX_CITATIONS_PER_CLAIM.
+    Labels the claim never cited are ignored. If the verifier names none, the claim's own order is kept."""
+    strongest = [x for x in dict.fromkeys(entailing) if x in cites] or cites
+    return strongest[:max(1, settings.max_citations_per_claim)]
+
+
 def route_after_verify(state: VerityState) -> str:
     return state["verification"]["route"]
 
@@ -301,7 +375,7 @@ _CITE_GROUP = re.compile(r"\[\s*(S\d+(?:\s*[,;]\s*S\d+)*)\s*\]")
 
 
 def normalize_citations(text: str, valid: set[str] | dict | None = None) -> str:
-    """'[S7, S8]' -> '[S7][S8]'; drops labels not in `valid` (hallucinated citations)."""
+    """'[S7, S8]' -> '[S7][S8]'; drops labels not in `valid` (hallucinated or unverified citations)."""
     def sub(m):
         labs = re.findall(r"S\d+", m.group(1))
         return "".join(f"[{lab}]" for lab in labs if valid is None or lab in valid)
@@ -347,7 +421,9 @@ def writer(state: VerityState):
                   f"{_memory_block(state.get('memories', []))}\n\nVerified findings:\n{findings}\n\n"
                   f"Conflicts:\n{confl}\n\nGaps:\n" + ("\n".join(gaps) or "(none)"),
                   tier="strong", fallback=fallback)
-    md, cites = _citations(md, ev)
+    # the brief may cite only what the verifier kept (plus both sides of a conflict), not everything retrieved
+    verified = {x for c in claims for x in c["cites"]} | {x for c in conflicts for x in c["side_a"] + c["side_b"]}
+    md, cites = _citations(md, {lab: e for lab, e in ev.items() if lab in verified})
     return {"answer": md, "citations": cites, "status": "answered", "discovery": []}
 
 
