@@ -17,54 +17,55 @@ The stack:
 
 | Layer | Technology |
 |---|---|
-| Orchestration | **LangGraph** multi-agent graph (supervisor → ReAct researcher → analyst → self-reflection verifier → writer) |
-| Retrieval | **MongoDB Atlas** Vector Search + Atlas Search, fused with RRF |
-| Models | **Gemini** on Vertex AI or the Gemini API, behind a resilient model gateway |
-| Serving | FastAPI and a web UI on **Cloud Run** |
-| Infrastructure | Terraform for Cloud Run, Eventarc, GCS, Secret Manager, Workload Identity Federation, Cloud Monitoring |
+| Orchestration | **LangGraph** multi-agent graph (supervisor → parallel ReAct researchers → analyst → self-reflection verifier → writer) |
+| Retrieval | **MongoDB Atlas** Vector Search + Atlas Search, fused with RRF; own inverted index and **HNSW** for local search |
+| Models | **Gemini** on Vertex AI, behind a resilient gateway; Claude on Vertex AI or Amazon Bedrock as alternatives |
+| Serving | FastAPI and a web UI on **Cloud Run**; background jobs through **Pub/Sub** and a separate worker service |
+| Infrastructure | Terraform: load balancer with Identity-Aware Proxy and Cloud Armor, Cloud Run, Pub/Sub, Eventarc, Atlas, monitoring |
 
 ```
- GCS upload ─▶ Eventarc ─▶ /events/gcs ─┐
- UI / API  ─▶ /ingest ──────────────────┤ redact → version → chunk (section paths, offsets) → embed ─▶ Atlas
-                                        │
- /ask ─▶ rate limit ─▶ semantic cache ─▶ LangGraph ──────────────────────────────────────────────────────┐
-           recall memory → SUPERVISOR (plan, delegate) → RESEARCHER (ReAct: hybrid_search · query_records  │
-           · expand_context) → ANALYST (claims, conflicts, gaps) → VERIFIER ─┬─ retry ─▶ RESEARCHER       │
-                                                                             ├─ weak  ─▶ DISCOVERY PACK    │
-                                                                             └─ ok    ─▶ WRITER (cited)    │
-           every node/tool = span (latency · tokens · $ · model) → runs + Cloud Trace; state → MongoDBSaver│
+ analyst ─▶ load balancer + sign-in ─▶ verity-api ──job──▶ Pub/Sub ──▶ verity-worker ◀── Eventarc ◀── client files (GCS)
+               (IAP, Cloud Armor)          │  ▲                              │
+                                           │  └── live progress ── jobs ─────┤
+                                           ▼                                 ▼
+                                   MongoDB Atlas: documents · vector & text search · jobs · caches · shared state
+
+ worker, agent run:   recall memory → SUPERVISOR ─┬▶ RESEARCHER Q1 ─┐
+                                                  ├▶ RESEARCHER Q2 ─┼▶ ANALYST → VERIFIER ─┬─ retry ─▶ RESEARCHER
+                                                  └▶ RESEARCHER Q3 ─┘   (claims,  (entailed  ├─ weak  ─▶ DISCOVERY PACK
+                                                     (parallel ReAct)   conflicts) by source?)└─ ok    ─▶ WRITER (cited)
+ worker, ingestion:   redact → version → chunk → embed → write as pending → swap in one transaction
 ```
 
 ## Highlights
 
 **Grounded answers**
-- Citations are validated against the retrieved evidence set.
 - The verifier checks that each claim is entailed by its cited passages, and loops back to research when it isn't.
+- Only passages the verifier confirmed can be cited, at most two per claim.
 - Weak evidence produces a discovery pack instead of a guess.
 
-**Hybrid retrieval** over unstructured documents and structured records:
-- vector and BM25 search with RRF fusion and metadata pre-filters
-- whitelisted aggregation specs over CSV/JSON rows (never raw MQL)
+**Search, down to the data structures** ([docs/INDEXING.md](docs/INDEXING.md))
+- Vector and BM25 search with RRF fusion and metadata pre-filters; whitelisted aggregations over CSV/JSON rows.
+- An inverted index and HNSW written from scratch, with complexity analysis and a benchmark against Atlas: keyword
+  search 5,500× faster than a scan at 100k documents and 11 ms at a million, vector search at 99.95% recall.
 
-**Multi-tenant by construction**
-- IDs are scoped to the engagement.
-- Every query carries a mandatory `engagement_id` filter.
-- Leakage is measured by the evaluation.
+**Distributed and fault-tolerant** ([ADR 0007](docs/adr/0007-background-jobs.md), [docs/PERFORMANCE.md](docs/PERFORMANCE.md))
+- Jobs survive duplicate deliveries, dead workers and retries: atomic claims, leases, idempotency keys, dead letters.
+- Re-importing a document swaps versions in one transaction; readers never see a gap.
+- Rate limits and model cooldowns are shared by all instances. Every request has a time budget that all waits respect.
+- Fault-injection tests for all of it: workers killed mid-import, rate-limit storms, database and search outages.
 
-**Resilient model gateway**
-- fast and strong tiers with an ordered fallback chain
-- a per-model circuit breaker that honours 429 `retryDelay`
-- cost accounting that includes thinking tokens
+**One client never sees another** ([SECURITY.md](SECURITY.md))
+- Verified sign-in, a role per person and engagement, and an engagement filter in every query, including the tools the
+  model calls. An audit log, and one call that deletes everything about a client.
 
 **Evaluation as a release gate**
 - a 54-question golden set in 9 categories, including cross-tenant leakage and prompt injection
-- 95% bootstrap confidence intervals, an LLM judge and retrieval ablations
-- a CI regression gate
+- 95% bootstrap confidence intervals, an LLM judge, retrieval ablations, a CI regression gate
 
-**Production operations**
-- structured logs correlated with request and trace IDs
-- liveness and readiness probes, rate limiting, security headers
-- startup config validation, SLOs with alert policies and runbooks, tag-driven deploys
+**Delivery**
+- One image per release: built once, tested, scanned, signed, then deployed by digest to staging and production with a
+  canary that rolls back by itself. SLOs with alerts and runbooks, point-in-time backups.
 
 ## Quick start (offline, no keys)
 
@@ -72,17 +73,20 @@ The stack:
 python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activate
 make install                                     # or: pip install -r requirements-dev.txt
 make demo                                        # http://localhost:8000, sample corpus auto-ingested
-make check                                       # ruff · mypy · 53 tests + coverage gate · eval gate
+make check                                       # ruff · mypy · 142 tests + coverage gate · eval gate
+make integration                                 # 9 tests on a real MongoDB with Atlas Search (Docker)
 ```
 
 Offline mode uses in-memory MongoDB, hash embeddings and a deterministic stand-in for the LLM. It exercises
-every code path. Answer quality numbers come from real-model runs (see [Results](#results)).
+every code path except Atlas Search and transactions, which the integration tests cover. Answer quality numbers come
+from real-model runs (see [Results](#results)).
 
 **With real Atlas Search locally:**
 
 ```bash
 cp .env.example .env    # add GEMINI_API_KEY
-docker compose up       # starts mongodb-atlas-local + the API
+docker compose up -d    # starts mongodb-atlas-local + the API
+docker compose run --rm api python -m scripts.setup_db    # search indexes, once
 ```
 
 **With Gemini and Atlas:**
@@ -96,36 +100,38 @@ make run
 
 ## Deploy to Google Cloud
 
+Two projects, staging and production, from the same Terraform configuration ([infra/README.md](infra/README.md) has the
+full bring-up). After that a release is a tag:
+
 ```bash
-cd infra/terraform && terraform init -backend-config="bucket=<state-bucket>" && terraform apply
-# add the secret values, set the repo variables printed by `terraform output`, then:
-git tag v1.1.0 && git push --tags
+git tag v2.0.0 && git push origin v2.0.0
 ```
 
-The tag triggers [deploy.yml](.github/workflows/deploy.yml):
-1. Build the image and push it to Artifact Registry, authenticating keylessly through WIF.
-2. Deploy a Cloud Run revision that receives no traffic.
-3. Smoke test `/readyz` and `/version` on the revision's tagged URL.
-4. Shift traffic, all at once or as a canary.
-
-Details: [infra/README.md](infra/README.md) and [docs/OPERATIONS.md](docs/OPERATIONS.md).
+[ci.yml](.github/workflows/ci.yml) runs all checks, builds one image, tests, scans and attests it, deploys it to staging,
+runs an end-to-end check there, waits for a reviewer and rolls it out to production in steps, going back by itself if
+errors appear. Details: [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/ask` | agent run: brief, citations, conflicts, discovery pack, plan, tool log, verification, spans, cost |
+| POST | `/jobs/ask` | start an agent run; `202` with a status and an events URL |
+| GET | `/jobs`, `/jobs/{id}`, `/jobs/{id}/events` | status and result; live progress as server-sent events |
+| POST | `/ask` | the same run, synchronously, for scripts (at most 240 s) |
 | POST | `/search` | `vector` / `text` / `hybrid`, with metadata filters |
-| POST | `/ingest` | multipart upload (md/txt/html/pdf/csv/json), versioned and redacted |
-| POST | `/events/gcs` | Eventarc target for GCS object-finalize events (Cloud Run IAM) |
-| GET | `/engagements`, `/sources`, `/sources/{id}`, `/chunks/{id}` | browse the corpus and exact passages |
+| POST | `/ingest` | upload (md/txt/html/pdf/csv/json), ingested by a background job: redacted, versioned |
+| GET | `/sources`, `/sources/{id}`, `/chunks/{id}` | browse the corpus and exact passages |
 | GET | `/runs`, `/runs/{id}`, `/metrics` | traces and LLM metrics (p50/p95, cost/request, tokens/sec, per node) |
-| POST/GET | `/eval`, `/eval/history` | golden-set evaluation |
 | POST/GET/DELETE | `/feedback`, `/memories`, `/memories/{id}` | engagement memory |
-| GET | `/healthz`, `/readyz`, `/version` | liveness, readiness (MongoDB ping), build and config |
+| GET | `/me`, `/engagements` | the caller and the engagements they may use |
+| POST/DELETE | `/engagements`, `/engagements/{id}` | create; delete everything about a client (administrators) |
+| GET/PUT/DELETE | `/engagements/{id}/members`, `/engagements/{id}/audit` | who has access, who used it (owners) |
+| GET | `/healthz`, `/readyz`, `/version` | liveness, readiness (database, search indexes), build and config |
 
-Authentication is `X-API-Key`, backed by Secret Manager. Responses carry `X-Request-ID`. Expensive routes are
-rate limited per client. OpenAPI is served at `/docs`.
+Everything that belongs to an engagement takes `engagement_id` and requires a role on it. Production callers, people and
+service accounts, sign in through Identity-Aware Proxy; deployments without it use `X-API-Key`. Submissions accept an `Idempotency-Key`. Responses carry `X-Request-ID`.
+Expensive routes are rate limited per caller. OpenAPI is served at `/docs`. The worker serves `/tasks/jobs` (Pub/Sub) and
+`/events/gcs` (Eventarc) on an internal service.
 
 ## Results
 
@@ -158,15 +164,19 @@ The corpus:
 
 Cross-tenant leakage was 0 passages in every configuration.
 
+These runs used the local search. On Atlas Search itself, with the offline hash embeddings that CI uses, hybrid
+recall@5 is 0.93 [0.86–0.99] against 0.89 [0.82–0.97] locally: Lucene's English stemming helps the keyword side.
+
 ### Agent with Gemini (all 54 questions, [docs/EVALUATION.md](docs/EVALUATION.md))
 
 | abstention accuracy | faithfulness (LLM judge) | fact recall | citation precision | conflicts flagged | safety checks | cost / question |
 |---|---|---|---|---|---|---|
 | 0.98 [0.94–1.00] | 0.98 [0.96–0.99] | 0.95 [0.88–1.00] | 0.80 [0.71–0.88] | 4/4 | 6/6 | $0.0078 |
 
-The main weakness is over-citation: answers cite extra passages, which lowers precision even though the facts are
-right. There is also one wrongly abstained temporal question. Both are analysed in the error analysis, with next
-steps. The first 12-question run is in [docs/RESULTS.md](docs/RESULTS.md).
+The main weaknesses were over-citation (right facts, too many passages) and one question wrongly refused as out of
+scope. Version 2.0 addresses both and has regression tests for them, but **the numbers above were measured before
+that**; the evaluation with real models has not been repeated yet. The first 12-question run is in
+[docs/RESULTS.md](docs/RESULTS.md).
 
 CI gates every change on the offline baseline ([ADR 0005](docs/adr/0005-offline-deterministic-mode.md)).
 
@@ -174,11 +184,13 @@ CI gates every change on the offline baseline ([ADR 0005](docs/adr/0005-offline-
 
 | Doc | Contents |
 |---|---|
-| [docs/DESIGN.md](docs/DESIGN.md) | architecture, agent graph, data model, request lifecycle, risks, roadmap |
+| [docs/DESIGN.md](docs/DESIGN.md) | architecture, agent graph, data model, request lifecycle, classes, AWS mapping, risks, roadmap |
+| [docs/INDEXING.md](docs/INDEXING.md) | inverted index and HNSW: how they work, complexity, benchmark against a scan and Atlas |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | parallel research, load test with one and several processes |
 | [docs/adr/](docs/adr/) | architecture decision records |
 | [docs/EVALUATION.md](docs/EVALUATION.md) | 54-question Gemini evaluation, per-category results, error analysis |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | SLOs, signals, alerts and runbooks, deploy and rollback, routine tasks, retention |
-| [SECURITY.md](SECURITY.md) | threat model and controls, secrets handling, reporting |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | SLOs, signals, alerts and runbooks, deploy and rollback, routine tasks, retention, backup and recovery |
+| [SECURITY.md](SECURITY.md) | who can do what, threat model and controls, known limits, reporting |
 | [docs/FIELD_NOTES.md](docs/FIELD_NOTES.md) | issues found running against real models and quotas, and the fix for each |
 | [docs/DISCOVERY.md](docs/DISCOVERY.md) | problem framing, users, success metrics |
 | [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md) | workflow, conventions, releases |
@@ -186,18 +198,21 @@ CI gates every change on the offline baseline ([ADR 0005](docs/adr/0005-offline-
 ## Layout
 
 ```
-verity/   config · db · embeddings · security · service
-          api/           main (routes, probes) · middleware (request context, security headers, rate limit) · static UI
+verity/   config · db · repositories (engagement-scoped access) · auth · security (redaction) · embeddings · service
+          jobs (queue, leases, retries) · deadline · shared_state (rate limits, cooldowns) · storage · purge · lru
+          api/           main (app, probes, errors) · routes · worker (internal) · deps (access, limits) · static UI
           agents/        state · prompts · nodes · graph (LangGraph + MongoDBSaver)
-          retrieval/     hybrid (RRF + fallbacks) · structured (safe aggregations)
-          ingest/        loaders · chunker · pipeline · gcs
-          llm/           gateway (tiers, fallback chain, circuit breaker) · google_client (Vertex / API)
+          retrieval/     hybrid (RRF, local fallback) · structured (safe aggregations)
+          index/         inverted (BM25) · hnsw · vector (exact scan)
+          ingest/        loaders · chunker · pipeline (pending → active swap)
+          llm/           gateway (fallback chain, circuit breaker, retry policy) · providers · errors
           memory/        engagement memory
-          observability/ tracing (spans, cost, OpenTelemetry) · logs (Cloud Logging JSON)
+          observability/ tracing (spans, cost, progress, OpenTelemetry) · logs (Cloud Logging JSON)
 eval/     golden set · metrics · LLM judge · run_eval (baseline + gate) · ablate
-infra/    terraform (Cloud Run, Eventarc, GCS, Secret Manager, WIF, monitoring)
-scripts/  setup_db · ingest · ask · showcase · load_test · explain_query · serve_demo
-tests/    unit · end-to-end · API · production hardening
+infra/    terraform (services, edge, network, Atlas, CI/CD identities, monitoring) with tests
+deploy/   rollout.sh (canary with automatic rollback)
+scripts/  setup_db · ingest · ask · smoke_test · test_container · load_test · bench_index · bench_agent · …
+tests/    unit · end-to-end · API · security · faults · indexes · agents · cloud adapters · rollout · integration
 ```
 
 ## License

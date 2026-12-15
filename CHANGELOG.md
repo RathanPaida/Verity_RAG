@@ -4,6 +4,59 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] - 2026-12-15
+
+Security fixes, background jobs and a production architecture that people can reach. The API changed, see *Breaking*.
+
+### Security
+- **The agent could read another client's passages.** `expand_context` looked up any chunk ID the model produced, without
+  an engagement filter; a prompt-injected document could have used that. Now scoped, and limited to chunks the run has
+  already retrieved
+- **PII in CSV/JSON rows was stored and embedded unredacted.** Every value is redacted now. Run
+  `python -m scripts.redact_stored_rows` once to clean what 1.x stored
+- **Access per engagement.** Verified sign-in through Identity-Aware Proxy, scoped API keys stored as hashes, roles per
+  person and engagement, audit log. Lookups by ID no longer cross engagements, including superseding a memory
+- Importing `gs://bucket/acme` also read `acme-other/…`
+- Deleting a client now reaches agent checkpoints, evaluation runs, cached vectors and old object versions
+- CI credentials work only for release tags, deploying only after the environment's reviewers approved
+
+### Added
+- Background jobs for agent runs, ingestion and deletion: Pub/Sub, a separate worker service, leases, idempotency keys,
+  retries, dead letters, live progress in the UI
+- `verity/index`: inverted index (BM25) and HNSW from scratch, with a benchmark against a scan and Atlas
+- Sub-questions are researched in parallel (2.2 times faster with four of them, at simulated model latency)
+- A time budget per request that every wait and model call respects
+- Rate limits and model cooldowns shared by all instances
+- Claude on Amazon Bedrock and `s3://` sources (`pip install verity[aws]`)
+- Fault-injection, security, index, cloud-adapter and rollout tests; integration tests on a real MongoDB with Atlas
+  Search. Coverage 86% (was 78%)
+- Terraform: load balancer with IAP and Cloud Armor, static egress address, Atlas with point-in-time backups, staging,
+  queue and outage alerts, tests
+- Delivery: one image built, tested, scanned, attested and deployed by digest; canary with automatic rollback
+- Locked dependencies with hashes; backup and disaster-recovery runbook
+
+### Changed
+- Briefs cite only passages the verifier confirmed, at most two per claim
+- "Out of scope" verdicts are checked against the corpus
+- Production answers 503 when Atlas Search is missing instead of scanning the collection, and is not ready without it
+- The LLM gateway is split into `ModelGateway`, `Provider`, `CircuitBreaker` and `RetryPolicy`
+- Claude on Vertex AI uses the `global` endpoint (`CLAUDE_VERTEX_REGION`); current models are not served in single regions
+
+### Fixed
+- A crash during re-import removed the document from search. Versions are now swapped in one transaction
+- Simultaneous imports of one file created several versions, and a slow older import could replace a newer one
+- The embedding cache grew without limit in the memory of Cloud Run instances
+- The container exited with status 0 when its configuration was invalid and it ran several processes
+- The container smoke test in CI used a library that is not in the image
+
+### Breaking
+- `POST /ingest` returns `202` and a job instead of the results
+- `/runs/{id}` and `DELETE /memories/{id}` need `engagement_id`
+- `user_id` in request bodies is ignored; it comes from the credentials
+- `POST /eval` does not exist in production (use the `verity-eval` job)
+- Production needs `VERITY_ROLE`, `PUBSUB_TOPIC` and other new settings; it refuses to start without them
+- `deploy/deploy.sh` is gone; it deployed the old single service
+
 ## [1.1.1] - 2026-11-22
 
 ### Added
