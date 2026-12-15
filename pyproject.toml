@@ -27,6 +27,7 @@ dependencies = [
   "google-genai>=1.30,<3",
   "pypdf>=5.0",
   "python-dotenv>=1.0",
+  "numpy>=1.26,<3",                  # local search indexes (verity/index)
 ]
 
 [project.optional-dependencies]

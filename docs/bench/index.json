@@ -1,0 +1,197 @@
+{
+ "machine": "Windows AMD64, Intel64 Family 6 Model 183 Stepping 1, GenuineIntel",
+ "python": "3.10.20",
+ "numpy": "2.2.6",
+ "k": 10,
+ "queries": 200,
+ "vectors": [
+  {
+   "n": 10000,
+   "dim": 256,
+   "exact": {
+    "p50_ms": 0.25,
+    "p95_ms": 0.411,
+    "recall": 1.0
+   },
+   "hnsw": {
+    "build_s": 42.0,
+    "m": 16,
+    "ef_construction": 100,
+    "search": [
+     {
+      "ef": 16,
+      "p50_ms": 0.395,
+      "p95_ms": 0.796,
+      "recall": 0.986
+     },
+     {
+      "ef": 32,
+      "p50_ms": 0.847,
+      "p95_ms": 1.263,
+      "recall": 0.9995
+     },
+     {
+      "ef": 64,
+      "p50_ms": 1.336,
+      "p95_ms": 2.275,
+      "recall": 1.0
+     },
+     {
+      "ef": 128,
+      "p50_ms": 2.402,
+      "p95_ms": 4.694,
+      "recall": 1.0
+     },
+     {
+      "ef": 256,
+      "p50_ms": 4.322,
+      "p95_ms": 7.208,
+      "recall": 1.0
+     }
+    ]
+   },
+   "atlas": {
+    "load_s": 0.5,
+    "index_s": 2.0,
+    "search": [
+     {
+      "num_candidates": 50,
+      "p50_ms": 4.226,
+      "p95_ms": 7.774,
+      "recall": 0.9865
+     },
+     {
+      "num_candidates": 100,
+      "p50_ms": 3.865,
+      "p95_ms": 5.074,
+      "recall": 0.9965
+     },
+     {
+      "num_candidates": 200,
+      "p50_ms": 4.626,
+      "p95_ms": 6.367,
+      "recall": 0.9995
+     }
+    ]
+   }
+  },
+  {
+   "n": 100000,
+   "dim": 256,
+   "exact": {
+    "p50_ms": 3.254,
+    "p95_ms": 3.866,
+    "recall": 1.0
+   },
+   "hnsw": {
+    "build_s": 486.9,
+    "m": 16,
+    "ef_construction": 100,
+    "search": [
+     {
+      "ef": 16,
+      "p50_ms": 0.833,
+      "p95_ms": 1.377,
+      "recall": 0.8245
+     },
+     {
+      "ef": 32,
+      "p50_ms": 1.132,
+      "p95_ms": 2.098,
+      "recall": 0.9635
+     },
+     {
+      "ef": 64,
+      "p50_ms": 1.834,
+      "p95_ms": 2.981,
+      "recall": 0.9995
+     },
+     {
+      "ef": 128,
+      "p50_ms": 3.163,
+      "p95_ms": 4.584,
+      "recall": 0.9995
+     },
+     {
+      "ef": 256,
+      "p50_ms": 5.464,
+      "p95_ms": 8.432,
+      "recall": 0.9995
+     }
+    ]
+   },
+   "atlas": {
+    "load_s": 8.1,
+    "index_s": 6.1,
+    "search": [
+     {
+      "num_candidates": 50,
+      "p50_ms": 11.175,
+      "p95_ms": 14.992,
+      "recall": 0.873
+     },
+     {
+      "num_candidates": 100,
+      "p50_ms": 9.731,
+      "p95_ms": 12.624,
+      "recall": 0.9475
+     },
+     {
+      "num_candidates": 200,
+      "p50_ms": 7.37,
+      "p95_ms": 9.521,
+      "recall": 0.994
+     }
+    ]
+   }
+  },
+  {
+   "n": 1000000,
+   "dim": 256,
+   "exact": {
+    "p50_ms": 28.158,
+    "p95_ms": 33.571,
+    "recall": 1.0
+   }
+  }
+ ],
+ "text": [
+  {
+   "n": 10000,
+   "build_s": 0.4,
+   "vocabulary": 38576,
+   "inverted": {
+    "p50_ms": 0.105,
+    "p95_ms": 0.184
+   },
+   "full_scan": {
+    "p50_ms": 343.207,
+    "queries": 20
+   },
+   "same_results_as_scan": true
+  },
+  {
+   "n": 100000,
+   "build_s": 5.4,
+   "vocabulary": 49994,
+   "inverted": {
+    "p50_ms": 0.623,
+    "p95_ms": 1.557
+   },
+   "full_scan": {
+    "p50_ms": 3435.642,
+    "queries": 3
+   },
+   "same_results_as_scan": true
+  },
+  {
+   "n": 1000000,
+   "build_s": 52.0,
+   "vocabulary": 50000,
+   "inverted": {
+    "p50_ms": 11.065,
+    "p95_ms": 27.96
+   }
+  }
+ ]
+}

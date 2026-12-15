@@ -9,6 +9,7 @@ langgraph-checkpoint-mongodb>=0.4,<1
 google-genai>=1.30,<3
 pypdf>=5.0
 python-dotenv>=1.0
+numpy>=1.26,<3
 # extras: gcp (GCS ingestion, Cloud Trace)
 google-cloud-storage>=2.18
 opentelemetry-sdk>=1.27
