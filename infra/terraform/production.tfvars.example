@@ -1,0 +1,14 @@
+environment                  = "production"
+project_id                   = "my-verity-production"
+region                       = "us-central1"
+domain                       = "verity.example.com"
+iap_members                  = ["group:analysts@example.com"]
+admin_users                  = ["lead@example.com"]
+image_reader_project_numbers = ["123456789012"] # project number of staging
+github_reviewers             = ["octocat"]      # empty = set the protection rules by hand
+min_instances                = 1
+max_instances                = 5
+worker_max_instances         = 5
+atlas_project_id             = ""                     # e.g. "64b7..." to create the cluster here
+billing_account              = ""                     # e.g. "000000-000000-000000" to enable the budget alert
+alert_email                  = "oncall@example.com"

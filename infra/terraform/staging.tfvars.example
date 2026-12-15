@@ -1,0 +1,7 @@
+environment          = "staging"
+project_id           = "my-verity-staging"
+region               = "us-central1"
+deletion_protection  = false
+max_instances        = 2
+worker_max_instances = 2
+alert_email          = "oncall@example.com"
