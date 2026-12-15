@@ -73,7 +73,7 @@ The stack:
 python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activate
 make install                                     # or: pip install -r requirements-dev.txt
 make demo                                        # http://localhost:8000, sample corpus auto-ingested
-make check                                       # ruff · mypy · 145 tests + coverage gate · eval gate
+make check                                       # ruff · mypy · 146 tests + coverage gate · eval gate
 make integration                                 # 9 tests on a real MongoDB with Atlas Search (Docker)
 ```
 
@@ -173,9 +173,10 @@ recall@5 is 0.93 [0.86–0.99] against 0.89 [0.82–0.97] locally: Lucene's Engl
 |---|---|---|---|---|---|---|
 | 0.98 [0.94–1.00] | 0.98 [0.96–0.99] | 0.95 [0.88–1.00] | 0.80 [0.71–0.88] | 4/4 | 6/6 | $0.0078 |
 
-The main weaknesses were over-citation (right facts, too many passages) and one question wrongly refused as out of
-scope. Version 2.0 addresses both and has regression tests for them, but **the numbers above were measured before
-that**; the evaluation with real models has not been repeated yet. The first 12-question run is in
+These numbers are from version 1.1. Its main weaknesses were over-citation (right facts, too many passages) and one
+question wrongly refused as out of scope. A first comparison on the affected questions shows the refusal fixed and
+better citations in version 2.0, but it covers only seven questions and raises one doubt about conflict detection; see
+[docs/EVALUATION.md](docs/EVALUATION.md#version-20-first-comparison-incomplete). The first 12-question run is in
 [docs/RESULTS.md](docs/RESULTS.md).
 
 CI gates every change on the offline baseline ([ADR 0005](docs/adr/0005-offline-deterministic-mode.md)).

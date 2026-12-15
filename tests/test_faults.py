@@ -14,7 +14,7 @@ from verity.api import main, routes
 from verity.config import settings
 from verity.ingest import pipeline
 from verity.ingest.loaders import Document
-from verity.llm.errors import LLMError
+from verity.llm.errors import LLMError, QuotaExhausted
 from verity.repositories import get_repos, now
 from verity.retrieval.hybrid import Filters, SearchUnavailable, hybrid_search
 
@@ -105,6 +105,17 @@ def test_transient_failures_are_retried_then_reported(client, queue, monkeypatch
     assert codes == [503] * (settings.job_max_attempts - 1) + [204]
     job = db.jobs().find_one({"_id": job_id})
     assert job["status"] == "failed" and "all models unavailable" in job["error"]
+
+
+def test_job_is_not_retried_when_the_daily_quota_is_gone(client, queue, monkeypatch):
+    def empty(*a, **k):
+        raise QuotaExhausted("quota used up")
+
+    monkeypatch.setattr(service, "ask", empty)
+    job_id = client.post("/jobs/ask", json=ASK).json()["job_id"]
+    assert client.post("/tasks/jobs", json=push(job_id)).status_code == 204
+    job = db.jobs().find_one({"_id": job_id})
+    assert job["status"] == "failed" and job["attempts"] == 1 and "quota" in job["error"]
 
 
 def test_job_that_kills_its_worker_is_given_up(client, queue):

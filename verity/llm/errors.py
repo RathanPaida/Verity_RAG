@@ -6,6 +6,10 @@ class LLMError(Exception):
     """The model layer could not produce an answer. Callers map it to HTTP 502 or a retryable job failure."""
 
 
+class QuotaExhausted(LLMError):
+    """Every model is out for longer than anyone should wait (daily quotas). Trying again soon is pointless."""
+
+
 def status_code(e: Exception) -> int | None:
     return getattr(e, "code", None) or getattr(e, "status_code", None)
 

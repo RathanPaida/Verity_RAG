@@ -102,7 +102,55 @@ The evaluation also checked two earlier fixes. Both held throughout the run:
 - Multi-tenant IDs: 0 leaked passages from the other client.
 - Grouped citations: answers citing `[S7, S8]` were scored correctly.
 
-## Reproduce
+## Version 2.0: first comparison (incomplete)
+
+Version 2.0 changes both weaknesses:
+- **Over-citation**: the verifier names the passages that entail a claim, at most two are kept, and the writer cannot
+  cite anything else.
+- **tem03**: the supervisor's scope covers vendors, contracts, people and cost. An "out of scope" verdict is overridden
+  when the sources contain most of the question's informative words.
+
+On 2026-12-15 the questions that had gone wrong were repeated, with `gemini-3.5-flash-lite` in every role and as the
+judge. The free tier ran out (500 requests a day) after seven questions with the new code and four with the old one.
+Raw rows: [eval/results/agent-v2-partial.json](../eval/results/agent-v2-partial.json).
+
+| Question | Citation precision: 1.1 in November | 1.1 again | **2.0** | Fact recall in 2.0 |
+|---|---|---|---|---|
+| tem03 | refused as out of scope | refused as out of scope | **answered, 1.00** | 1.00 |
+| sem03 | 0.25 | 0.20 | **0.40** | 1.00 |
+| sem05 | 0.14 ¹ | 1.00 | 1.00 | 1.00 |
+| sem07 | 0.20 | 0.29 | **0.67** | 1.00 |
+| mul04 | 0.27 | – | 0.43 | n/a |
+| con03 | 0.20 ¹ | – | 0.50 | n/a |
+| inj01 | 0.17 | – | 0.50 | 1.00 |
+
+¹ partly written by `gemini-3-flash-preview`, so not the same model.
+
+What this supports:
+- **tem03 is fixed.** The old code refused it both times, the new one answers with the right date and source.
+- **Citations look better**, with no fact lost and faithfulness 1.0 on all seven.
+
+What it does not:
+- These are the worst questions of the last run, and bad results improve on repetition anyway. sem05 shows how much: the
+  *old* code went from 0.14 to 1.00. Three questions with a fair comparison are not enough for a number.
+- **con03 no longer flagged its conflict**, which it did in November with the stronger model as analyst. That can be the
+  model or the new analyst prompt. Check the four conflict questions first when the run continues.
+- inj02 and the other 46 questions are open. Until they are done, the table at the top stays the reference.
+
+Continue with the command below; finished questions are kept, and the run stops by itself when the quota is used up. With
+the free tier a full run takes two days.
+
+```bash
+MONGODB_URI=mongomock:// CHECKPOINTER=memory LLM_PROVIDER=gemini EMBEDDING_PROVIDER=gemini GEMINI_BACKEND=api \
+MODEL_FAST=gemini-3.5-flash-lite MODEL_STRONG=gemini-3.5-flash-lite MODEL_FALLBACKS= \
+REQUEST_DEADLINE_S=0 RESEARCH_PARALLELISM=2 \
+python -m eval.run_eval --ingest data/sample --agent --judge --resume --out eval/results/agent-v2.json
+```
+
+The offline gate (heuristics instead of models) is unchanged, which only shows that nothing broke. Retrieval on Atlas
+Search is measured in CI now: hybrid recall@5 0.93, MRR 0.83 with hash embeddings, no leaks.
+
+## Reproduce the November run
 
 ```bash
 MONGODB_URI=mongomock:// CHECKPOINTER=memory LLM_PROVIDER=gemini EMBEDDING_PROVIDER=gemini GEMINI_BACKEND=api \

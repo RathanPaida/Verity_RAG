@@ -30,7 +30,7 @@ from . import service, storage
 from .config import settings
 from .deadline import DeadlineExceeded, deadline
 from .ingest.pipeline import ingest_path
-from .llm.errors import LLMError
+from .llm.errors import LLMError, QuotaExhausted
 from .observability.logs import request_id_var
 from .observability.tracing import Span, report_progress
 from .purge import purge_engagement
@@ -192,6 +192,8 @@ def run_job(job_id: str, repos: Repositories | None = None) -> str:
         with deadline(limit_s), report_progress(progress):
             result = HANDLERS[job["kind"]](job, repos)
         status, error, outcome = "succeeded", None, DONE
+    except QuotaExhausted as e:
+        result, status, error, outcome = None, "failed", str(e)[:300], FAILED
     except TRANSIENT as e:
         log.warning("job %s attempt %d failed: %s", job_id, job["attempts"], e)
         if job["attempts"] < settings.job_max_attempts:

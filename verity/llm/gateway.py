@@ -27,7 +27,7 @@ from .. import deadline
 from ..config import settings
 from ..observability.tracing import current_span
 from ..shared_state import SharedState, shared_state
-from .errors import LLMError, is_network_error, is_timeout, retry_delay, status_code
+from .errors import LLMError, QuotaExhausted, is_network_error, is_timeout, retry_delay, status_code
 from .providers import Completion, FakeProvider, Provider, make_provider
 
 __all__ = ["CircuitBreaker", "LLMError", "ModelGateway", "RetryPolicy", "generate", "is_fake"]
@@ -100,8 +100,8 @@ class ModelGateway:
             if round_:
                 soonest = min(self.breaker.open_for(m) for m in chain)
                 if soonest > self.policy.max_wait_s:
-                    errors.append(f"next model available in {soonest / 60:.0f} min")
-                    break  # daily quotas are used up: waiting a minute cannot help
+                    raise QuotaExhausted(f"quota used up for task '{task}' on {', '.join(chain)}; "
+                                         f"next look in {soonest / 60:.0f} min")
                 deadline.sleep(max(self.policy.round_backoff_s * round_, soonest + 0.5), "an available model")
             for model in chain:
                 if self.breaker.open_for(model) > 0:

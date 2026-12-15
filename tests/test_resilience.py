@@ -9,7 +9,7 @@ import pytest
 from verity import deadline
 from verity.config import settings
 from verity.llm import gateway
-from verity.llm.errors import LLMError
+from verity.llm.errors import LLMError, QuotaExhausted
 from verity.llm.providers import Completion, Provider, make_provider
 from verity.shared_state import MemoryState, MongoState, TokenBucket
 
@@ -127,7 +127,7 @@ def test_exhausted_daily_quota_is_not_waited_for():
 
     gw = gateway.ModelGateway(Flaky(DailyQuota()), MemoryState())
     t0 = time.monotonic()
-    with pytest.raises(LLMError, match="next model available in 60 min"):
+    with pytest.raises(QuotaExhausted, match="next look in 60 min"):
         gw.generate("t", "s", "p")
     assert time.monotonic() - t0 < 1 and gw.provider.calls == 2
 

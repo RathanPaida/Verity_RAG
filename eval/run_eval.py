@@ -136,6 +136,7 @@ def _score(g: dict, r: dict, judge: bool) -> dict:
 
 
 def eval_agent(engagement_id: str, golden: list[dict], judge: bool = False, resume: bool = False) -> dict:
+    from verity.llm.errors import QuotaExhausted
     from verity.service import ask
 
     RESULTS.mkdir(parents=True, exist_ok=True)
@@ -156,6 +157,9 @@ def eval_agent(engagement_id: str, golden: list[dict], judge: bool = False, resu
             continue
         try:
             row = _score(g, ask(g["question"], engagement_id, use_cache=False), judge)
+        except QuotaExhausted as e:  # the rest would fail the same way; finished questions are in the checkpoint
+            sys.exit(f"stopped at {g['id']} with {len(rows)} of {len(golden)} questions scored: {e}\n"
+                     "continue with the same command and --resume once the quota is back")
         except Exception as e:  # one failed question must not abort the whole evaluation
             row = {"id": g["id"], "category": g["category"], "status": "error", "error": str(e)[:300],
                    "abstention_correct": False, "citation_precision": float("nan"), "fact_recall": float("nan"),
