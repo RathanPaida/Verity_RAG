@@ -26,10 +26,12 @@ Security fixes, background jobs and a production architecture that people can re
 - `verity/index`: inverted index (BM25) and HNSW from scratch, with a benchmark against a scan and Atlas
 - Sub-questions are researched in parallel (2.2 times faster with four of them, at simulated model latency)
 - A time budget per request that every wait and model call respects
-- Rate limits and model cooldowns shared by all instances
+- Rate limits and model cooldowns shared by all instances. A model whose daily quota is used up is left alone instead of
+  being asked again every minute
 - Claude on Amazon Bedrock and `s3://` sources (`pip install verity[aws]`)
 - Fault-injection, security, index, cloud-adapter and rollout tests; integration tests on a real MongoDB with Atlas
-  Search. Coverage 86% (was 78%)
+  Search; API and worker as separate containers with the Pub/Sub emulator, including a worker killed mid-job. Coverage
+  86% (was 78%)
 - Terraform: load balancer with IAP and Cloud Armor, static egress address, Atlas with point-in-time backups, staging,
   queue and outage alerts, tests
 - Delivery: one image built, tested, scanned, attested and deployed by digest; canary with automatic rollback

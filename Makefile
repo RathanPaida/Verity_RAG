@@ -1,4 +1,4 @@
-.PHONY: install lint type test cov integration gate check lock run demo docker bench
+.PHONY: install lint type test cov integration gate check lock run demo docker services bench
 
 PY ?= python
 OFFLINE = MONGODB_URI=mongomock:// LLM_PROVIDER=fake EMBEDDING_PROVIDER=hash EMBEDDING_DIM=256 CHECKPOINTER=memory
@@ -42,3 +42,6 @@ demo:               ## fully offline demo with the sample corpus
 
 docker:             ## build the container image and test it end to end
 	docker build -t verity:local . && PYTHON=$(PY) bash scripts/test_container.sh verity:local
+
+services:           ## API, Pub/Sub emulator and worker in separate containers, including a killed worker (after `make docker`)
+	$(PY) scripts/test_services.py verity:local

@@ -73,7 +73,7 @@ The stack:
 python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activate
 make install                                     # or: pip install -r requirements-dev.txt
 make demo                                        # http://localhost:8000, sample corpus auto-ingested
-make check                                       # ruff · mypy · 142 tests + coverage gate · eval gate
+make check                                       # ruff · mypy · 143 tests + coverage gate · eval gate
 make integration                                 # 9 tests on a real MongoDB with Atlas Search (Docker)
 ```
 
@@ -211,7 +211,7 @@ verity/   config · db · repositories (engagement-scoped access) · auth · sec
 eval/     golden set · metrics · LLM judge · run_eval (baseline + gate) · ablate
 infra/    terraform (services, edge, network, Atlas, CI/CD identities, monitoring) with tests
 deploy/   rollout.sh (canary with automatic rollback)
-scripts/  setup_db · ingest · ask · smoke_test · test_container · load_test · bench_index · bench_agent · …
+scripts/  setup_db · ingest · ask · smoke_test · test_container · test_services · load_test · bench_index · bench_agent · …
 tests/    unit · end-to-end · API · security · faults · indexes · agents · cloud adapters · rollout · integration
 ```
 

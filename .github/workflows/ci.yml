@@ -124,6 +124,8 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Test the container
         run: bash scripts/test_container.sh verity:ci
+      - name: Test API and worker as separate services, and a job whose worker is killed
+        run: python3 scripts/test_services.py verity:ci
 
   terraform:
     runs-on: ubuntu-latest

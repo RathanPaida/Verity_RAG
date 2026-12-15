@@ -7,8 +7,9 @@
 
 Failure handling, in order: a rate-limited model (429) is skipped until the server-suggested time and the next
 model in the chain takes over; a dropped connection is retried on the same model; a 5xx moves on; a client error
-(400) fails at once. When every model is cooling down the gateway waits, but never past the request's deadline
-(verity/deadline.py), so an abandoned request cannot keep spending tokens.
+(400) fails at once. When every model is cooling down the gateway waits for the first one to come back, unless that
+takes longer than a minute (a daily quota) or than the request's deadline allows (verity/deadline.py), so an abandoned
+request cannot keep spending tokens.
 
 Every call records tokens, latency and cost on the current tracing span.
 """
@@ -44,7 +45,8 @@ class RetryPolicy:
     network_backoff_s: float = 3.0  # grows linearly per attempt
     round_backoff_s: float = 10.0  # minimum wait between rounds, grows linearly
     default_cooldown_s: float = 30.0  # for a 429 without a suggested delay
-    max_wait_s: float = 65.0  # provider rate windows are one minute
+    max_wait_s: float = 65.0  # longest wait for a model; per-minute quotas are back by then
+    max_cooldown_s: float = 3600.0  # an exhausted daily quota suggests hours; look again after one
 
 
 class CircuitBreaker:
@@ -58,7 +60,7 @@ class CircuitBreaker:
         return max(0.0, self._state.cooldown_until(model) - time.time())
 
     def trip(self, model: str, suggested_s: float | None) -> float:
-        wait = min(self._policy.max_wait_s, suggested_s or self._policy.default_cooldown_s)
+        wait = min(self._policy.max_cooldown_s, suggested_s or self._policy.default_cooldown_s)
         self._state.set_cooldown(model, time.time() + wait)
         return wait
 
@@ -97,8 +99,10 @@ class ModelGateway:
         for round_ in range(self.policy.rounds):
             if round_:
                 soonest = min(self.breaker.open_for(m) for m in chain)
-                deadline.sleep(min(self.policy.max_wait_s, max(self.policy.round_backoff_s * round_, soonest + 0.5)),
-                               "an available model")
+                if soonest > self.policy.max_wait_s:
+                    errors.append(f"next model available in {soonest / 60:.0f} min")
+                    break  # daily quotas are used up: waiting a minute cannot help
+                deadline.sleep(max(self.policy.round_backoff_s * round_, soonest + 0.5), "an available model")
             for model in chain:
                 if self.breaker.open_for(model) > 0:
                     continue

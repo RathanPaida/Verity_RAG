@@ -14,6 +14,7 @@ import base64
 import itertools
 import json
 import logging
+import os
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -77,16 +78,22 @@ class InlineQueue(JobQueue):
 
 class PubSubQueue(JobQueue):
     """Production: a Pub/Sub topic whose push subscription calls the worker service (`POST /tasks/jobs`).
-    Pub/Sub provides redelivery with backoff and a dead-letter topic. The REST call needs no extra SDK."""
+    Pub/Sub provides redelivery with backoff and a dead-letter topic. The REST call needs no extra SDK.
+    PUBSUB_EMULATOR_HOST points it at Google's emulator, as in the official client libraries."""
 
     def __init__(self, topic: str):
-        self._url = f"https://pubsub.googleapis.com/v1/{topic}:publish"
+        emulator = os.getenv("PUBSUB_EMULATOR_HOST")
+        self._emulated = bool(emulator)
+        self._url = f"{f'http://{emulator}' if emulator else 'https://pubsub.googleapis.com'}/v1/{topic}:publish"
 
     @lru_cache(maxsize=1)  # noqa: B019 - one queue per process
     def _session(self) -> Any:
         import google.auth
+        import requests
         from google.auth.transport.requests import AuthorizedSession
 
+        if self._emulated:
+            return requests.Session()
         credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/pubsub"])
         return AuthorizedSession(credentials)
 

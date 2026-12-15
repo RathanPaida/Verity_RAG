@@ -46,6 +46,31 @@ def test_rate_limit_storm_stops_at_the_deadline():
     assert time.monotonic() - t0 < 1 and gw.provider.calls == 2
 
 
+def test_exhausted_daily_quota_is_not_waited_for():
+    """Seen with the free tier: "retry in 56581s". The model stays out of the way while another one serves; when it
+    is the only one, the caller hears so at once instead of after three rounds of waiting."""
+    class DailyQuota(Exception):
+        code = 429
+        details = {"error": {"details": [{"retryDelay": "56581s"}]}}
+
+    class OneExhausted(Flaky):
+        def complete(self, model, *args):
+            self.calls += 1
+            if model == "primary":
+                raise DailyQuota
+            return Completion("ok", 1, 1)
+
+    gw = gateway.ModelGateway(OneExhausted(DailyQuota()), MemoryState())
+    assert [gw.generate("t", "s", "p") for _ in range(3)] == ["ok"] * 3
+    assert gw.provider.calls == 4 and gw.breaker.open_for("primary") > 3000  # asked once, then left alone
+
+    gw = gateway.ModelGateway(Flaky(DailyQuota()), MemoryState())
+    t0 = time.monotonic()
+    with pytest.raises(LLMError, match="next model available in 60 min"):
+        gw.generate("t", "s", "p")
+    assert time.monotonic() - t0 < 1 and gw.provider.calls == 2
+
+
 def test_one_instances_rate_limit_protects_the_others():
     shared = MemoryState()  # stands in for MongoDB, which integration tests cover
     a, b = (gateway.ModelGateway(Flaky(RateLimited()), shared, gateway.RetryPolicy(rounds=1)) for _ in range(2))
