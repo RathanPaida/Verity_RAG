@@ -73,7 +73,7 @@ The stack:
 python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activate
 make install                                     # or: pip install -r requirements-dev.txt
 make demo                                        # http://localhost:8000, sample corpus auto-ingested
-make check                                       # ruff · mypy · 143 tests + coverage gate · eval gate
+make check                                       # ruff · mypy · 145 tests + coverage gate · eval gate
 make integration                                 # 9 tests on a real MongoDB with Atlas Search (Docker)
 ```
 

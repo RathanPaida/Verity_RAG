@@ -46,6 +46,8 @@ Security fixes, background jobs and a production architecture that people can re
 
 ### Fixed
 - A crash during re-import removed the document from search. Versions are now swapped in one transaction
+- A model that accepted a request and never answered could block a run for many minutes, because the SDK repeated the call
+  with the full timeout each time. Only the gateway retries now; agent steps time out after 45 s and move to the next model
 - Simultaneous imports of one file created several versions, and a slow older import could replace a newer one
 - The embedding cache grew without limit in the memory of Cloud Run instances
 - The container exited with status 0 when its configuration was invalid and it ran several processes

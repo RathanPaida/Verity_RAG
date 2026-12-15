@@ -5,8 +5,8 @@
       ├─ CircuitBreaker  models that are rate-limited right now, shared by all instances
       └─ RetryPolicy     how often and how long to wait
 
-Failure handling, in order: a rate-limited model (429) is skipped until the server-suggested time and the next
-model in the chain takes over; a dropped connection is retried on the same model; a 5xx moves on; a client error
+Failure handling, in order: a rate-limited model (429) is skipped until the server-suggested time and the next model in
+the chain takes over; a dropped connection is retried on the same model; a 5xx or a timeout moves on; a client error
 (400) fails at once. When every model is cooling down the gateway waits for the first one to come back, unless that
 takes longer than a minute (a daily quota) or than the request's deadline allows (verity/deadline.py), so an abandoned
 request cannot keep spending tokens.
@@ -27,7 +27,7 @@ from .. import deadline
 from ..config import settings
 from ..observability.tracing import current_span
 from ..shared_state import SharedState, shared_state
-from .errors import LLMError, is_network_error, retry_delay, status_code
+from .errors import LLMError, is_network_error, is_timeout, retry_delay, status_code
 from .providers import Completion, FakeProvider, Provider, make_provider
 
 __all__ = ["CircuitBreaker", "LLMError", "ModelGateway", "RetryPolicy", "generate", "is_fake"]
@@ -129,7 +129,8 @@ class ModelGateway:
                     wait = self.breaker.trip(model, retry_delay(e))
                     errors.append(f"{model}: 429 (cooling down {wait:.0f}s)")
                     return None
-                if network and attempt < self.policy.network_attempts - 1:
+                # a dropped connection is worth repeating; a model that did not answer in time will hang again
+                if network and not is_timeout(e) and attempt < self.policy.network_attempts - 1:
                     deadline.sleep(self.policy.network_backoff_s * (attempt + 1), "a retry after a dropped connection")
                     continue
                 if status in _UNAVAILABLE or network:
@@ -153,7 +154,8 @@ class ModelGateway:
 
 @lru_cache(maxsize=4)
 def _gateway(provider: str, state_backend: str) -> ModelGateway:
-    return ModelGateway(make_provider(provider), shared_state())
+    policy = RetryPolicy(network_attempts=settings.llm_retry_attempts)
+    return ModelGateway(make_provider(provider), shared_state(), policy)
 
 
 def default_gateway() -> ModelGateway:

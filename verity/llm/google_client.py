@@ -3,15 +3,14 @@
 Backend selection:
   GOOGLE_CLOUD_PROJECT set -> Vertex AI (ADC / service account; production on GCP)
   otherwise                -> Gemini Developer API (GEMINI_API_KEY or GOOGLE_API_KEY)
-Retries with exponential backoff on 429 / 5xx are handled by the SDK.
+The SDK's own retries are off: it repeats a call with the full timeout and sleeps in between, without knowing the
+request's deadline or the other models. The gateway and the embedder retry instead.
 """
 from __future__ import annotations
 
 from functools import lru_cache
 
 from ..config import settings
-
-RETRY_CODES = [408, 500, 502, 503, 504]  # 429 is handled in the gateway (retryDelay, then fallback)
 
 
 def backend() -> str:
@@ -29,9 +28,7 @@ def gemini_client():
     from google import genai
     from google.genai import types
 
-    retry = types.HttpRetryOptions(attempts=settings.llm_retry_attempts, initial_delay=2.0, max_delay=30.0,
-                                   exp_base=2.0, http_status_codes=RETRY_CODES)
-    http = types.HttpOptions(timeout=settings.llm_timeout_ms, retry_options=retry)
+    http = types.HttpOptions(timeout=settings.llm_timeout_ms, retry_options=types.HttpRetryOptions(attempts=1))
     if backend() == "vertex":
         return genai.Client(vertexai=True, project=settings.gcp_project, location=settings.gcp_location,
                             http_options=http)

@@ -50,7 +50,8 @@ class Settings:
     model_fallbacks = [m.strip() for m in os.getenv(
         "MODEL_FALLBACKS", "gemini-3-flash-preview,gemini-3.5-flash-lite").split(",") if m.strip()]
     llm_retry_attempts = _i("LLM_RETRY_ATTEMPTS", 3)      # per model, before falling back
-    llm_timeout_ms = _i("LLM_TIMEOUT_MS", 120_000)
+    llm_timeout_ms = _i("LLM_TIMEOUT_MS", 120_000)  # analyst and writer: long outputs
+    llm_fast_timeout_ms = _i("LLM_FAST_TIMEOUT_MS", 45_000)  # short agent steps; a model that hangs is replaced
     fast_thinking_level = os.getenv("FAST_THINKING_LEVEL", "low")  # minimal | low | medium | high (Gemini 3)
     fake_llm_latency_ms = _i("FAKE_LLM_LATENCY_MS", 0)  # offline benchmarks: simulated model latency per call
 

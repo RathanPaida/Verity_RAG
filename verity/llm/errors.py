@@ -16,6 +16,10 @@ def is_network_error(e: Exception) -> bool:
                                        or any(c.__name__ == "APIConnectionError" for c in type(e).__mro__))
 
 
+def is_timeout(e: Exception) -> bool:
+    return isinstance(e, TimeoutError) or any("Timeout" in c.__name__ for c in type(e).__mro__)
+
+
 def retry_delay(e: Exception) -> float | None:
     """Server-suggested wait from a 429: google.rpc.RetryInfo (retryDelay '34s') or a Retry-After header."""
     details = getattr(e, "details", None)

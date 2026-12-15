@@ -55,16 +55,22 @@ class GeminiEmbedder(Embedder):
         return out
 
     def _call(self, contents, cfg, attempts: int = 4):
-        from .llm.errors import retry_delay, status_code
+        from google.genai import types
+
+        from .llm.errors import is_network_error, retry_delay, status_code
 
         for i in range(attempts):
             deadline.check("embedding")
+            cfg.http_options = types.HttpOptions(timeout=deadline.cap_timeout_ms(settings.llm_fast_timeout_ms))
             try:
                 return self.client.models.embed_content(model=self.name, contents=contents, config=cfg)
             except Exception as e:
-                if status_code(e) != 429 or i == attempts - 1:
+                limited = status_code(e) == 429
+                transient = limited or (status_code(e) or 0) >= 500 or is_network_error(e)
+                if not transient or i == attempts - 1:
                     raise
-                deadline.sleep(min(65.0, retry_delay(e) or 10.0 * (i + 1)) + 1, "the embedding rate limit")
+                wait = min(65.0, retry_delay(e) or 10.0 * (i + 1)) + 1 if limited else 2.0 ** (i + 1)
+                deadline.sleep(wait, "the embedding model")
 
 
 _TOK = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")

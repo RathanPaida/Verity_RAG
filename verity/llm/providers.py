@@ -42,6 +42,10 @@ class Provider(ABC):
     @abstractmethod
     def complete(self, model: str, system: str, prompt: str, schema: dict | None, tier: str) -> Completion: ...
 
+    def timeout_ms(self, tier: str) -> int:
+        """Limit for one call: by kind of task, and never more than the request has left."""
+        return deadline.cap_timeout_ms(self.cfg.llm_timeout_ms if tier == "strong" else self.cfg.llm_fast_timeout_ms)
+
 
 class GeminiProvider(Provider):
     name = "gemini"
@@ -59,7 +63,7 @@ class GeminiProvider(Provider):
 
         cfg = types.GenerateContentConfig(
             system_instruction=system,
-            http_options=types.HttpOptions(timeout=deadline.cap_timeout_ms(self.cfg.llm_timeout_ms)))
+            http_options=types.HttpOptions(timeout=self.timeout_ms(tier)))
         if model.startswith("gemini-3"):
             # Gemini 3 is tuned for the default temperature; control depth with the thinking level instead.
             # Inner agent steps (plan / ReAct / verify) think less for latency; analyst & writer use the default.
@@ -93,8 +97,7 @@ class _ClaudeProvider(Provider):
         if schema:
             config["format"] = {"type": "json_schema", "schema": schema}
         # retries belong to the gateway, which knows the deadline and the other models
-        client = self.client().with_options(timeout=deadline.cap_timeout_ms(self.cfg.llm_timeout_ms) / 1000,
-                                            max_retries=0)
+        client = self.client().with_options(timeout=self.timeout_ms(tier) / 1000, max_retries=0)
         try:
             resp = client.messages.create(model=model, max_tokens=self.MAX_TOKENS, system=system,
                                           messages=[{"role": "user", "content": prompt}], output_config=config)

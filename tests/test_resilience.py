@@ -1,12 +1,16 @@
 """Time budgets, shared rate limits and the gateway under a rate-limit storm."""
+import json
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from verity import deadline
+from verity.config import settings
 from verity.llm import gateway
 from verity.llm.errors import LLMError
-from verity.llm.providers import Completion, Provider
+from verity.llm.providers import Completion, Provider, make_provider
 from verity.shared_state import MemoryState, MongoState, TokenBucket
 
 
@@ -44,6 +48,63 @@ def test_rate_limit_storm_stops_at_the_deadline():
     with deadline.deadline(5), pytest.raises(deadline.DeadlineExceeded):
         gw.generate("t", "sys", "prompt")
     assert time.monotonic() - t0 < 1 and gw.provider.calls == 2
+
+
+@pytest.fixture()
+def gemini_server(monkeypatch):
+    """The real SDK talking to a local server on which models named "hang-..." accept the request and never answer."""
+    from verity.llm import google_client
+
+    requests, release = [], threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path.split("/")[-1].split(":")[0])
+            if requests[-1].startswith("hang"):
+                release.wait(30)
+                return
+            body = json.dumps({"candidates": [{"content": {"parts": [{"text": "ok"}]}}], "usageMetadata": {
+                "promptTokenCount": 1, "candidatesTokenCount": 1}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args): ...
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(settings, "gemini_backend", "api")
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    google_client.gemini_client.cache_clear()
+    yield requests
+    google_client.gemini_client.cache_clear()
+    release.set()
+    server.shutdown()
+
+
+def test_hanging_model_is_replaced_after_one_timeout(gemini_server, monkeypatch):
+    """Seen in the evaluation: the SDK's hidden retries turned one silent connection into minutes of waiting."""
+    monkeypatch.setattr(settings, "model_fast", "hang-primary")
+    monkeypatch.setattr(settings, "model_fallbacks", ["backup"])
+    monkeypatch.setattr(settings, "llm_fast_timeout_ms", 1000)
+    gw = gateway.ModelGateway(make_provider("gemini"), MemoryState())
+    t0 = time.monotonic()
+    assert gw.generate("t", "s", "p") == "ok"
+    assert gemini_server == ["hang-primary", "backup"] and time.monotonic() - t0 < 10
+
+
+def test_hanging_model_cannot_outlast_the_deadline(gemini_server, monkeypatch):
+    monkeypatch.setattr(settings, "model_fast", "hang-primary")
+    monkeypatch.setattr(settings, "model_fallbacks", [])
+    gw = gateway.ModelGateway(make_provider("gemini"), MemoryState())
+    t0 = time.monotonic()
+    with deadline.deadline(2), pytest.raises(deadline.DeadlineExceeded):
+        gw.generate("t", "s", "p")
+    assert gemini_server == ["hang-primary"] and time.monotonic() - t0 < 10
 
 
 def test_exhausted_daily_quota_is_not_waited_for():
