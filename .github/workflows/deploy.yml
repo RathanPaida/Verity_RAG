@@ -1,49 +1,64 @@
-# Continuous delivery to Cloud Run. Keyless auth via Workload Identity Federation (no JSON keys).
-# One-time setup: `terraform apply` in infra/terraform, then set repository variables
-#   GCP_PROJECT, GCP_REGION, GCP_WIF_PROVIDER, GCP_DEPLOY_SA
+# Roll one attested image out to one environment. Called by ci.yml for every release; run by hand (from a v* tag)
+# to redeploy an earlier image. Setup: infra/README.md.
 name: deploy
 on:
-  push: { tags: ["v*"] }
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      image: { type: string, required: true, description: "registry/verity@sha256:..." }
+      canary: { type: boolean, default: true }
   workflow_dispatch:
     inputs:
-      traffic:
-        description: "Percent of traffic for the new revision (canary)"
-        default: "100"
-concurrency: { group: deploy, cancel-in-progress: false }
-permissions: { contents: read, id-token: write }
+      environment: { type: choice, options: [staging, production], default: staging }
+      image: { type: string, required: true, description: "registry/verity@sha256:..." }
+      canary: { type: boolean, default: true }
+concurrency: { group: "deploy-${{ inputs.environment }}", cancel-in-progress: false }
+permissions: { contents: read, id-token: write, attestations: read }
 
 jobs:
   deploy:
-    if: ${{ vars.GCP_PROJECT != '' }}
     runs-on: ubuntu-latest
-    environment: production
+    environment: ${{ inputs.environment }} # reviewers, allowed tags, and the identity Google accepts
     env:
-      IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT }}/verity/verity:${{ github.sha }}
+      IMAGE: ${{ inputs.image }}
+      PROJECT: ${{ vars.GCP_PROJECT }}
+      REGION: ${{ vars.GCP_REGION }}
     steps:
       - uses: actions/checkout@v4
+      - name: Only deploy by digest
+        run: '[[ "$IMAGE" =~ @sha256:[0-9a-f]{64}$ ]] || { echo "::error::not a digest: $IMAGE"; exit 1; }'
       - uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SA }}
       - uses: google-github-actions/setup-gcloud@v2
-      - name: Build and push to Artifact Registry
+      - name: Verify that this repository's release workflow built the image
+        env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gcloud auth configure-docker ${{ vars.GCP_REGION }}-docker.pkg.dev --quiet
-          docker build --build-arg BUILD_SHA=${{ github.sha }} -t "$IMAGE" .
-          docker push "$IMAGE"
-      - name: Deploy new revision without traffic
+          gh attestation verify "oci://$IMAGE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml"
+      - name: Update database indexes
         run: |
-          gcloud run deploy verity-api --image "$IMAGE" --region ${{ vars.GCP_REGION }} \
-            --project ${{ vars.GCP_PROJECT }} --no-traffic --tag "sha-${GITHUB_SHA::7}" \
-            --update-env-vars BUILD_SHA=${{ github.sha }}
-      - name: Smoke test the tagged revision (readiness + one offline-safe request)
+          for job in setup ingest eval; do
+            gcloud run jobs update "verity-$job" --image "$IMAGE" --region "$REGION" --project "$PROJECT" --quiet
+          done
+          gcloud run jobs execute verity-setup --wait --region "$REGION" --project "$PROJECT"
+      # A revision only becomes ready when /readyz passes: valid configuration, database and search indexes.
+      - name: Deploy both services without traffic
         run: |
-          TAG="sha-${GITHUB_SHA::7}"
-          TAG_URL=$(gcloud run services describe verity-api --region ${{ vars.GCP_REGION }}             --project ${{ vars.GCP_PROJECT }} --format json | jq -r --arg t "$TAG" '.status.traffic[] | select(.tag==$t) | .url')
-          TOKEN=$(gcloud auth print-identity-token --impersonate-service-account ${{ vars.GCP_DEPLOY_SA }}             --audiences "$TAG_URL" --include-email)
-          for i in $(seq 1 10); do curl -fsS -H "Authorization: Bearer $TOKEN" "$TAG_URL/readyz" && break; sleep 6; done
-          curl -fsS -H "Authorization: Bearer $TOKEN" "$TAG_URL/version"
+          for service in verity-worker verity-api; do
+            gcloud run deploy "$service" --image "$IMAGE" --region "$REGION" --project "$PROJECT" \
+              --no-traffic --tag candidate --update-env-vars "BUILD_SHA=$GITHUB_SHA" --quiet
+          done
       - name: Shift traffic
+        run: bash deploy/rollout.sh ${{ inputs.canary && '10 50 100' || '100' }}
+      - name: End-to-end check (upload, ask, cited answer, purge)
+        if: inputs.environment == 'staging' # production accepts traffic only through the load balancer
+        env:
+          VERITY_KEY: ${{ secrets.SMOKE_TEST_API_KEY }}
         run: |
-          gcloud run services update-traffic verity-api --region ${{ vars.GCP_REGION }} \
-            --project ${{ vars.GCP_PROJECT }} --to-tags "sha-${GITHUB_SHA::7}=${{ inputs.traffic || '100' }}"
+          URL=$(gcloud run services describe verity-api --region "$REGION" --project "$PROJECT" --format 'value(status.url)')
+          GOOGLE_ID_TOKEN=$(gcloud auth print-identity-token --audiences "$URL" \
+            --impersonate-service-account "${{ vars.GCP_DEPLOY_SA }}" --include-email)
+          export GOOGLE_ID_TOKEN
+          python3 scripts/smoke_test.py --url "$URL"
