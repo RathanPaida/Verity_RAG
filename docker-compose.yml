@@ -4,7 +4,7 @@
 services:
   mongo:
     image: mongodb/mongodb-atlas-local:8.0
-    ports: ["27017:27017"]
+    ports: ["127.0.0.1:27017:27017"]   # no password: reachable from this machine only
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 10s
@@ -15,12 +15,14 @@ services:
     build: .
     depends_on:
       mongo: { condition: service_healthy }
-    ports: ["8080:8080"]
+    ports: ["127.0.0.1:8080:8080"]
     env_file: [.env]
     environment:
       MONGODB_URI: mongodb://mongo:27017/?directConnection=true
       AUTO_INGEST_SAMPLE: "1"
       LOG_FORMAT: text
+      SHARED_STATE: mongo        # the image runs two processes; they share rate limits and cooldowns
+      EMBEDDING_CACHE: mongo
     read_only: true
     tmpfs: [/tmp]
 

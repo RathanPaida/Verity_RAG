@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sys
 import time
 from collections import defaultdict
@@ -45,7 +46,7 @@ HERE = Path(__file__).parent
 ROOT = HERE.parent
 GOLDEN = HERE / "golden.jsonl"
 BASELINE = HERE / "baseline.json"
-RESULTS = HERE / "results"
+RESULTS = Path(os.getenv("EVAL_RESULTS_DIR") or HERE / "results")  # the container's code directory is read-only
 OTHER_TENANT = ("data/sample-globex", "globex-logistics")  # second engagement used for leakage tests
 
 # metric -> (direction, tolerated regression)
@@ -137,7 +138,7 @@ def _score(g: dict, r: dict, judge: bool) -> dict:
 def eval_agent(engagement_id: str, golden: list[dict], judge: bool = False, resume: bool = False) -> dict:
     from verity.service import ask
 
-    RESULTS.mkdir(exist_ok=True)
+    RESULTS.mkdir(parents=True, exist_ok=True)
     ckpt = RESULTS / f"agent-checkpoint-{engagement_id}-{_config_key()}.jsonl"
     done: dict[str, dict] = {}
     if resume and ckpt.exists():
@@ -224,6 +225,18 @@ def ingest_corpora(engagement_id: str, path: str) -> None:
         ingest_path(ROOT / other_path, other_eng)
 
 
+def wait_for_search(engagement_id: str, timeout_s: float = 120) -> None:
+    """Atlas Search indexes new documents within seconds, not instantly; measuring before that measures nothing."""
+    total = db.chunks().count_documents({"engagement_id": engagement_id, "status": "active"})
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        f = Filters(engagement_id)
+        if len(hybrid_search("system", f, k=total, mode="vector")) >= total and hybrid_search("outage", f, mode="text"):
+            return
+        time.sleep(1)
+    sys.exit(f"search indexes did not catch up with {total} chunks in {timeout_s:.0f} s")
+
+
 def run(engagement_id: str, modes: list[str], k: int, agent: bool = False, judge: bool = False,
         resume: bool = False) -> dict:
     golden = load_golden()
@@ -283,6 +296,7 @@ def main():
     ap.add_argument("--judge", action="store_true", help="LLM-as-judge faithfulness on answered questions")
     ap.add_argument("--resume", action="store_true", help="skip questions already scored with this config")
     ap.add_argument("--ingest", help="ingest this path first (plus the second tenant used for leakage tests)")
+    ap.add_argument("--wait-for-search", action="store_true", help="after --ingest, wait until Atlas Search is current")
     ap.add_argument("--save-baseline", action="store_true")
     ap.add_argument("--gate", action="store_true", help="exit 1 if metrics regress vs eval/baseline.json")
     ap.add_argument("--out", help="also write the full report JSON here")
@@ -291,6 +305,8 @@ def main():
 
     if args.ingest:
         ingest_corpora(args.engagement, args.ingest)
+        if args.wait_for_search:
+            wait_for_search(args.engagement)
 
     report = run(args.engagement, args.modes.split(","), args.k, args.agent, args.judge, args.resume)
     _print(report, args.verbose)
