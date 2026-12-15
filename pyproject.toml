@@ -28,11 +28,14 @@ dependencies = [
   "pypdf>=5.0",
   "python-dotenv>=1.0",
   "numpy>=1.26,<3",                  # local search indexes (verity/index)
+  "google-auth[requests]>=2.30,<3",  # IAP assertions, Pub/Sub publishing
+  "cryptography>=43",                # ES256 signatures of IAP assertions
 ]
 
 [project.optional-dependencies]
 gcp = ["google-cloud-storage>=2.18", "opentelemetry-sdk>=1.27", "opentelemetry-exporter-gcp-trace>=1.7"]
 claude = ["anthropic[vertex]>=1.0"]
+aws = ["anthropic[bedrock]>=1.0", "boto3>=1.34"]  # Claude on Amazon Bedrock, s3:// sources
 dev = ["pytest>=8.0", "pytest-cov>=5.0", "mongomock>=4.1", "httpx>=0.27", "ruff>=0.6", "mypy>=1.11",
        "pre-commit>=3.7", "pip-audit>=2.7"]
 
@@ -85,7 +88,8 @@ check_untyped_defs = true
 # --------------------------------------------------------------------------- tests
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q --strict-markers"
+addopts = "-q --strict-markers -m 'not integration'"
+markers = ["integration: needs a MongoDB with Atlas Search (VERITY_IT_MONGODB_URI)"]
 filterwarnings = ["ignore::DeprecationWarning"]
 
 [tool.coverage.run]

@@ -1,14 +1,19 @@
-"""MongoDB collections and index management (vector + Atlas Search + TTL + regular)."""
+"""MongoDB collections, transactions and index management (vector + Atlas Search + TTL + regular)."""
 from __future__ import annotations
 
+import logging
 import time
+from collections.abc import Callable
 from functools import lru_cache
+from typing import Any
 
 from pymongo import ASCENDING, MongoClient
 from pymongo.errors import OperationFailure
 from pymongo.operations import SearchIndexModel
 
 from .config import settings
+
+log = logging.getLogger("verity.db")
 
 
 def is_mock() -> bool:
@@ -88,7 +93,68 @@ def answer_cache():
     return _coll("answer_cache")
 
 
+def engagements():
+    return _coll("engagements")
+
+
+def members():
+    return _coll("engagement_members")
+
+
+def audit():
+    return _coll("audit")
+
+
+def jobs():
+    return _coll("jobs")
+
+
+def embedding_cache():
+    return _coll("embedding_cache")
+
+
+def rate_limits():
+    return _coll("rate_limits")
+
+
+def model_cooldowns():
+    return _coll("model_cooldowns")
+
+
+# LangGraph's MongoDBSaver defaults; state documents contain evidence text, so data deletion must reach them
+CHECKPOINT_COLLECTIONS = ("checkpoints", "checkpoint_writes")
+
+
+def checkpoints(name: str):
+    return _coll(name)
+
+
+COLLECTIONS = ("sources", "chunks", "memories", "runs", "eval_runs", "answer_cache", "engagements",
+               "engagement_members", "audit", "jobs", "embedding_cache", "rate_limits", "model_cooldowns")
+
+
+# ----------------------------------------------------------------------------- transactions
+
+@lru_cache(maxsize=1)
+def _replica_set(_client_id: int) -> bool:
+    hello = client().admin.command("hello")
+    return bool(hello.get("setName")) or hello.get("msg") == "isdbgrid"
+
+
+def in_transaction(fn: Callable[[Any], None]) -> bool:
+    """Run fn(session) atomically. Multi-document transactions need a replica set (Atlas always is one;
+    mongodb-atlas-local is a single-node one). Without it fn runs once with session=None and the caller orders
+    its writes so that a crash between them is harmless. Returns whether a transaction was used."""
+    if is_mock() or not _replica_set(id(client())):
+        fn(None)
+        return False
+    with client().start_session() as session:
+        session.with_transaction(fn)
+    return True
+
+
 FILTER_FIELDS = ["engagement_id", "kind", "owner", "doc_date", "source_id", "status"]
+ANSWER_CACHE_INDEX = "answer_cache_vector"
 
 
 def vector_index_def(dim: int) -> dict:
@@ -114,10 +180,43 @@ TEXT_INDEX_DEF = {
     },
 }
 
-MEMORY_VECTOR_DEF = lambda dim: {"fields": [  # noqa: E731
-    {"type": "vector", "path": "embedding", "numDimensions": dim, "similarity": "cosine"},
-    {"type": "filter", "path": "engagement_id"}, {"type": "filter", "path": "status"},
-]}
+def _vector_def(dim: int, *filters: str) -> dict:
+    return {"fields": [{"type": "vector", "path": "embedding", "numDimensions": dim, "similarity": "cosine"}]
+            + [{"type": "filter", "path": f} for f in filters]}
+
+
+def search_index_specs(dim: int) -> list[tuple[Callable, str, str, dict]]:
+    """(collection accessor, index name, type, definition) for every Atlas Search / Vector Search index."""
+    return [(chunks, settings.vector_index, "vectorSearch", vector_index_def(dim)),
+            (chunks, settings.text_index, "search", TEXT_INDEX_DEF),
+            (memories, "memories_vector", "vectorSearch", _vector_def(dim, "engagement_id", "status")),
+            (answer_cache, ANSWER_CACHE_INDEX, "vectorSearch",
+             _vector_def(dim, "engagement_id", "fingerprint", "filters_key"))]
+
+
+# Retrieval is wrong without these; the memory and answer-cache indexes only cost quality or money.
+REQUIRED_SEARCH_INDEXES = (("chunks", "chunks_vector"), ("chunks", "chunks_text"))
+_index_status: tuple[float, list[str]] = (0.0, [])
+
+
+def missing_search_indexes(max_age_s: float = 30.0) -> list[str]:
+    """Required search indexes that are missing or still building. A query against a missing index does not
+    raise on Atlas, it returns nothing, so only this check can tell "no matches" from "no index". Cached."""
+    global _index_status
+    checked_at, missing = _index_status
+    if time.monotonic() - checked_at < max_age_s and checked_at:
+        return missing
+    missing = []
+    if not is_mock():
+        for coll_name, index in REQUIRED_SEARCH_INDEXES:
+            try:
+                ready = {i["name"] for i in _coll(coll_name).list_search_indexes() if i.get("queryable")}
+            except OperationFailure:  # not an Atlas deployment
+                ready = set()
+            if index not in ready:
+                missing.append(f"{coll_name}.{index}")
+    _index_status = (time.monotonic(), missing)
+    return missing
 
 
 def _ensure_search_index(coll, name: str, kind: str, definition: dict, log) -> None:
@@ -132,8 +231,9 @@ def _ensure_search_index(coll, name: str, kind: str, definition: dict, log) -> N
 
 def ensure_indexes(dim: int, wait: bool = True, log=print) -> None:
     d = _db()
-    for name in ("sources", "chunks", "memories", "runs", "eval_runs", "answer_cache"):
-        if name not in d.list_collection_names():
+    existing = set(d.list_collection_names())
+    for name in COLLECTIONS:
+        if name not in existing:
             d.create_collection(name)
 
     sources().create_index([("engagement_id", 1), ("source_key", 1), ("version", 1)], unique=True)
@@ -145,15 +245,28 @@ def ensure_indexes(dim: int, wait: bool = True, log=print) -> None:
     answer_cache().create_index([("created_at", ASCENDING)],
                                 expireAfterSeconds=max(1, int(settings.cache_ttl_hours * 3600)))
     answer_cache().create_index([("engagement_id", 1), ("fingerprint", 1)])
+    members().create_index([("user_id", 1)])
+    members().create_index([("engagement_id", 1)])
+    audit().create_index([("ts", ASCENDING)], expireAfterSeconds=400 * 86400)
+    audit().create_index([("engagement_id", 1), ("ts", -1)])
+    jobs().create_index([("created_at", ASCENDING)], expireAfterSeconds=7 * 86400)
+    jobs().create_index([("engagement_id", 1), ("created_at", -1)])
+    jobs().create_index([("idempotency_key", 1)], unique=True,
+                        partialFilterExpression={"idempotency_key": {"$type": "string"}})
+    embedding_cache().create_index([("created_at", ASCENDING)],
+                                   expireAfterSeconds=settings.embedding_cache_ttl_days * 86400)
+    embedding_cache().create_index([("engagements", 1)])
+    rate_limits().create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
+    model_cooldowns().create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
     log("regular + TTL indexes ok")
     if is_mock():
         log("mongomock: skipping search indexes (Python fallbacks will be used)")
         return
 
+    specs = search_index_specs(dim)
     try:
-        _ensure_search_index(chunks(), settings.vector_index, "vectorSearch", vector_index_def(dim), log)
-        _ensure_search_index(chunks(), settings.text_index, "search", TEXT_INDEX_DEF, log)
-        _ensure_search_index(memories(), "memories_vector", "vectorSearch", MEMORY_VECTOR_DEF(dim), log)
+        for coll, name, kind, definition in specs:
+            _ensure_search_index(coll(), name, kind, definition, log)
     except OperationFailure as e:
         log(f"!! search indexes unavailable ({e.details.get('errmsg', e) if e.details else e}). "
             "Use Atlas or mongodb/mongodb-atlas-local; Python fallbacks will be used.")
@@ -161,8 +274,9 @@ def ensure_indexes(dim: int, wait: bool = True, log=print) -> None:
 
     if wait:
         for _ in range(120):
-            states = [i.get("queryable") for c in (chunks(), memories()) for i in c.list_search_indexes()]
-            if states and all(states):
+            states = [i.get("queryable") for c in (chunks(), memories(), answer_cache())
+                      for i in c.list_search_indexes()]
+            if len(states) >= len(specs) and all(states):
                 log("all search indexes queryable")
                 return
             time.sleep(2)

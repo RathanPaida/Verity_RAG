@@ -3,8 +3,9 @@ import re
 import pytest
 
 from eval.metrics import mrr, ndcg_at_k, recall_at_k, source_key
+from verity.index.inverted import bm25_scan
 from verity.ingest.chunker import chunk_records, chunk_text
-from verity.retrieval.hybrid import bm25, rrf_fuse
+from verity.retrieval.hybrid import rrf_fuse, tokenize
 from verity.retrieval.structured import SpecError, build_pipeline
 from verity.security import redact
 
@@ -48,8 +49,8 @@ def test_rrf_rewards_agreement():
 
 
 def test_bm25_exact_code():
-    docs = [{"_id": 1, "text": "upstream timeout ERR-4471 on PAY-API"}, {"_id": 2, "text": "database failover"}]
-    assert bm25("ERR-4471", docs)[0][0]["_id"] == 1
+    docs = ["database failover", "upstream timeout ERR-4471 on PAY-API"]
+    assert [i for i, _ in bm25_scan("ERR-4471", docs, tokenize)] == [1]
 
 
 def test_structured_spec_is_whitelisted():
@@ -80,32 +81,6 @@ def test_grouped_citations_normalized_and_hallucinations_dropped():
     assert normalize_citations("x [S7, S8; S9] y [S2]", {"S7", "S9", "S2"}) == "x [S7][S9] y [S2]"
 
 
-def test_gateway_circuit_breaker_falls_back_on_429(monkeypatch):
-    from verity.config import settings
-    from verity.llm import gateway
-
-    class RateLimited(Exception):
-        code = 429
-        details = {"error": {"details": [{"retryDelay": "20s"}]}}
-
-    calls = []
-
-    def fake_call(m, *a, **k):
-        calls.append(m)
-        if m == "primary":
-            raise RateLimited()
-        return "ok", 1, 1
-
-    monkeypatch.setattr(gateway, "_call_gemini", fake_call)
-    monkeypatch.setattr(settings, "llm_provider", "gemini")
-    monkeypatch.setattr(settings, "model_fallbacks", ["backup"])
-    gateway._cooldown.clear()
-    assert gateway._call_with_fallbacks("t", "primary", "", "", None, "fast")[3] == "backup"
-    assert gateway._call_with_fallbacks("t", "primary", "", "", None, "fast")[3] == "backup"
-    assert calls == ["primary", "backup", "backup"]  # primary skipped while cooling down
-    gateway._cooldown.clear()
-
-
 def test_bare_list_means_any_of():
     p = build_pipeline("e", {"match": {"severity": ["SEV1", "SEV2"]}, "group_by": "service"})
     assert p[0]["$match"]["fields.severity"] == {"$in": ["SEV1", "SEV2"]}
@@ -128,18 +103,18 @@ def test_source_spec_validated():
 
 
 def test_persistent_embedding_cache(tmp_path):
-    from verity.embeddings import CachedEmbedder, HashEmbedder
+    from verity.embeddings import CachedEmbedder, HashEmbedder, SqliteVectorStore
 
     class Counting(HashEmbedder):
         calls = 0
 
-        def embed(self, texts, kind="document"):
+        def embed(self, texts, kind="document", engagement_id=None):
             Counting.calls += len(texts)
             return super().embed(texts, kind)
 
     path = str(tmp_path / "e.sqlite")
-    a = CachedEmbedder(Counting(64), path)
+    a = CachedEmbedder(Counting(64), SqliteVectorStore(path))
     v1 = a.embed(["alpha", "beta"])
-    b = CachedEmbedder(Counting(64), path)  # new process / instance, same file
+    b = CachedEmbedder(Counting(64), SqliteVectorStore(path))  # new process / instance, same file
     v2 = b.embed(["beta", "alpha", "gamma"])
     assert Counting.calls == 3 and v2[1] == v1[0] and b.hits == 2

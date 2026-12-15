@@ -7,11 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from verity.api import main
-from verity.api.middleware import TokenBucket
 from verity.config import Settings, settings
 from verity.llm import gateway
+from verity.llm.providers import Completion, Provider
 from verity.observability.logs import JsonFormatter, request_id_var
 from verity.security import redact
+from verity.shared_state import MemoryState, TokenBucket
 
 
 @pytest.fixture()
@@ -82,7 +83,9 @@ def test_production_config_validation(monkeypatch):
                  "embedding_provider": "hash"}.items():
         monkeypatch.setattr(s, k, v)
     problems = " | ".join(s.problems())
-    assert "VERITY_API_KEY" in problems and "mongomock" in problems and "offline providers" in problems
+    for expected in ("authentication is not configured", "mongomock", "offline providers", "VERITY_ROLE=all",
+                     "QUEUE_BACKEND=inline", "SHARED_STATE=memory", "ALLOW_SEARCH_FALLBACK=1"):
+        assert expected in problems
     monkeypatch.setattr(s, "gemini_backend", "vertex")
     monkeypatch.setattr(s, "gcp_project", "")
     assert any("GOOGLE_CLOUD_PROJECT" in p for p in s.problems())
@@ -124,60 +127,67 @@ class _Err(Exception):
         self.details = {"error": {"details": [{"retryDelay": f"{delay}s"}]}} if delay else None
 
 
-@pytest.fixture()
-def live_gateway(monkeypatch):
-    monkeypatch.setattr(settings, "llm_provider", "gemini")
-    monkeypatch.setattr(settings, "model_fallbacks", ["backup-model"])
-    monkeypatch.setattr(gateway.time, "sleep", lambda s: None)
-    gateway._cooldown.clear()
-    yield
-    gateway._cooldown.clear()
+class Scripted(Provider):
+    """A provider whose models answer, or fail, as scripted."""
+    name = "scripted"
+
+    def __init__(self, models: dict):
+        super().__init__()
+        self.models, self.calls = models, []
+
+    def model_for(self, tier):
+        return next(iter(self.models))
+
+    def fallbacks(self):
+        return list(self.models)[1:]
+
+    def complete(self, model, system, prompt, schema, tier):
+        self.calls.append(model)
+        reply = self.models[model]
+        if isinstance(reply, Exception):
+            raise reply
+        return Completion(reply, 10, 5)
 
 
-def test_gateway_falls_back_on_429_and_opens_circuit(live_gateway, monkeypatch):
-    calls = []
+def make_gateway(models: dict) -> gateway.ModelGateway:
+    return gateway.ModelGateway(Scripted(models), MemoryState(),
+                                gateway.RetryPolicy(network_backoff_s=0, round_backoff_s=0, max_wait_s=0.01))
 
-    def fake_call(model, system, prompt, schema, tier="fast"):
-        calls.append(model)
-        if model == settings.model_fast:
-            raise _Err(429, delay=20)
-        return '{"ok": true}', 10, 5
 
-    monkeypatch.setattr(gateway, "_call_gemini", fake_call)
-    assert gateway.generate("t", "sys", "prompt", schema={"type": "object"}) == {"ok": True}
-    assert calls == [settings.model_fast, "backup-model"]
+def test_gateway_falls_back_on_429_and_opens_circuit():
+    gw = gateway.ModelGateway(Scripted({"primary": _Err(429, delay=20), "backup": '{"ok": true}'}), MemoryState())
+    assert gw.generate("t", "sys", "prompt", schema={"type": "object"}) == {"ok": True}
+    assert gw.provider.calls == ["primary", "backup"]
+    assert 18 < gw.breaker.open_for("primary") <= 20  # the server's suggested delay
     # the primary is cooling down now, so the next call goes straight to the fallback
-    calls.clear()
-    gateway.generate("t", "sys", "prompt")
-    assert calls == ["backup-model"]
+    gw.provider.calls.clear()
+    gw.generate("t", "sys", "prompt")
+    assert gw.provider.calls == ["backup"]
 
 
-def test_gateway_raises_after_exhausting_chain(live_gateway, monkeypatch):
-    def overloaded(*a, **k):
-        raise _Err(503)
-
-    monkeypatch.setattr(gateway, "_call_gemini", overloaded)
+def test_gateway_raises_after_exhausting_chain():
+    gw = make_gateway({"a": _Err(503), "b": _Err(500)})
     with pytest.raises(gateway.LLMError, match="all models unavailable"):
-        gateway.generate("t", "sys", "prompt")
+        gw.generate("t", "sys", "prompt")
+    assert gw.provider.calls == ["a", "b"] * gw.policy.rounds
 
 
-def test_gateway_does_not_retry_client_errors(live_gateway, monkeypatch):
-    calls = []
+def test_gateway_retries_dropped_connections_on_the_same_model():
+    gw = make_gateway({"a": ConnectionError("reset"), "b": "fine"})
+    assert gw.generate("t", "sys", "prompt") == "fine"
+    assert gw.provider.calls == ["a"] * gw.policy.network_attempts + ["b"]
 
-    def bad_request(model, *a, **k):
-        calls.append(model)
-        raise _Err(400)
 
-    monkeypatch.setattr(gateway, "_call_gemini", bad_request)
+def test_gateway_does_not_retry_client_errors():
+    gw = make_gateway({"a": _Err(400), "b": "never asked"})
     with pytest.raises(gateway.LLMError, match="call failed"):
-        gateway.generate("t", "sys", "prompt")
-    assert calls == [settings.model_fast]
+        gw.generate("t", "sys", "prompt")
+    assert gw.provider.calls == ["a"]
 
 
-def test_gateway_rejects_invalid_json(live_gateway, monkeypatch):
-    monkeypatch.setattr(gateway, "_call_gemini", lambda *a, **k: ("not json", 1, 1))
+def test_gateway_rejects_invalid_json():
     with pytest.raises(gateway.LLMError, match="invalid JSON"):
-        gateway.generate("t", "sys", "prompt", schema={"type": "object"})
+        make_gateway({"a": "not json"}).generate("t", "sys", "prompt", schema={"type": "object"})
 
 
 @pytest.mark.parametrize("text,secret", [

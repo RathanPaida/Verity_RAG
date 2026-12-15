@@ -1,11 +1,14 @@
-"""Provider-agnostic LLM gateway.
+"""Model gateway: one call site for every agent, resilient to rate limits and outages.
 
-    generate(task, system, prompt, schema=None, tier="fast"|"strong", fallback=callable)
+    ModelGateway
+      ├─ Provider        which API, which models (strategy; see providers.py)
+      ├─ CircuitBreaker  models that are rate-limited right now, shared by all instances
+      └─ RetryPolicy     how often and how long to wait
 
-Providers:
-  gemini - Gemini on Vertex AI via the google-genai SDK (default, GCP-native)
-  claude - Claude on Vertex AI via the Anthropic SDK (AnthropicVertex)
-  fake   - offline & deterministic: returns `fallback()` so the whole graph runs without keys (dev/tests/CI)
+Failure handling, in order: a rate-limited model (429) is skipped until the server-suggested time and the next
+model in the chain takes over; a dropped connection is retried on the same model; a 5xx moves on; a client error
+(400) fails at once. When every model is cooling down the gateway waits, but never past the request's deadline
+(verity/deadline.py), so an abandoned request cannot keep spending tokens.
 
 Every call records tokens, latency and cost on the current tracing span.
 """
@@ -15,190 +18,149 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+from .. import deadline
 from ..config import settings
 from ..observability.tracing import current_span
+from ..shared_state import SharedState, shared_state
+from .errors import LLMError, is_network_error, retry_delay, status_code
+from .providers import Completion, FakeProvider, Provider, make_provider
+
+__all__ = ["CircuitBreaker", "LLMError", "ModelGateway", "RetryPolicy", "generate", "is_fake"]
 
 log = logging.getLogger("verity.llm")
 
-
-class LLMError(Exception):
-    pass
-
-
-def is_fake() -> bool:
-    return settings.llm_provider == "fake"
-
-
-def _model_for(tier: str) -> str:
-    if settings.llm_provider == "claude":
-        return settings.claude_model
-    if settings.llm_provider == "fake":
-        return "fake"
-    return settings.model_strong if tier == "strong" else settings.model_fast
-
-
-def _gemini():
-    from .google_client import gemini_client
-
-    return gemini_client()
-
-
-@lru_cache(maxsize=1)
-def _claude():
-    from anthropic import AnthropicVertex
-
-    return AnthropicVertex(project_id=settings.gcp_project, region=settings.gcp_location)
-
-
-def _call_gemini(model: str, system: str, prompt: str, schema: dict | None,
-                 tier: str = "fast") -> tuple[str, int, int]:
-    from google.genai import types
-
-    cfg = types.GenerateContentConfig(system_instruction=system)
-    if model.startswith("gemini-3"):
-        # Gemini 3 is tuned for the default temperature; control depth with thinking level instead.
-        # Inner agent steps (plan / ReAct / verify) use low thinking for latency; analyst & writer use the default.
-        if tier == "fast":
-            cfg.thinking_config = types.ThinkingConfig(
-                thinking_level=types.ThinkingLevel(settings.fast_thinking_level.upper()))
-    else:
-        cfg.temperature = 0.2
-    if schema:
-        cfg.response_mime_type = "application/json"
-        cfg.response_json_schema = schema
-    resp = _gemini().models.generate_content(model=model, contents=prompt, config=cfg)
-    um = resp.usage_metadata
-    # Thinking tokens are billed as output tokens.
-    out_tokens = (um.candidates_token_count or 0) + (getattr(um, "thoughts_token_count", 0) or 0)
-    return resp.text or "", (um.prompt_token_count or 0), out_tokens
-
-
-def _call_claude(model: str, system: str, prompt: str, schema: dict | None) -> tuple[str, int, int]:
-    import anthropic
-
-    kwargs: dict[str, Any] = {"output_config": {"effort": "medium"}}
-    if schema:
-        kwargs["output_config"]["format"] = {"type": "json_schema", "schema": schema}
-    try:
-        resp = _claude().messages.create(model=model, max_tokens=16000, system=system,
-                                         messages=[{"role": "user", "content": prompt}], **kwargs)
-    except anthropic.APIStatusError as e:
-        raise LLMError(f"Claude error {e.status_code}: {e.message}") from e
-    except anthropic.APIConnectionError as e:
-        raise LLMError("Could not reach Claude on Vertex AI") from e
-    if resp.stop_reason == "refusal":
-        raise LLMError("model declined the request")
-    text = "".join(b.text for b in resp.content if b.type == "text")
-    return text, resp.usage.input_tokens, resp.usage.output_tokens
-
-
 # HTTP statuses that mean "this model can't serve right now" -> try the next model in the chain.
-_FALLBACK_STATUSES = {429, 500, 502, 503, 504}
-_MAX_RATE_LIMIT_WAIT_S = 65.0
-_cooldown: dict[str, float] = {}  # model -> unix time until which it is rate-limited
+_UNAVAILABLE = {429, 500, 502, 503, 504, 529}
 
 
-def _status(e: Exception) -> int | None:
-    return getattr(e, "code", None) or getattr(e, "status_code", None)
+@dataclass(frozen=True)
+class RetryPolicy:
+    rounds: int = 3  # passes over the whole model chain
+    network_attempts: int = 3  # per model, for dropped connections
+    network_backoff_s: float = 3.0  # grows linearly per attempt
+    round_backoff_s: float = 10.0  # minimum wait between rounds, grows linearly
+    default_cooldown_s: float = 30.0  # for a 429 without a suggested delay
+    max_wait_s: float = 65.0  # provider rate windows are one minute
 
 
-def _is_network_error(e: Exception) -> bool:
-    return _status(e) is None and (isinstance(e, (ConnectionError, TimeoutError))
-                                   or type(e).__module__.split(".")[0] in ("httpx", "httpcore"))
+class CircuitBreaker:
+    """Open while a model is rate-limited. State is shared, so one instance's 429 protects all of them."""
+
+    def __init__(self, state: SharedState, policy: RetryPolicy):
+        self._state, self._policy = state, policy
+
+    def open_for(self, model: str) -> float:
+        """Seconds until the model may be called again (0 = closed, go ahead)."""
+        return max(0.0, self._state.cooldown_until(model) - time.time())
+
+    def trip(self, model: str, suggested_s: float | None) -> float:
+        wait = min(self._policy.max_wait_s, suggested_s or self._policy.default_cooldown_s)
+        self._state.set_cooldown(model, time.time() + wait)
+        return wait
 
 
-def _retry_delay(e: Exception) -> float | None:
-    """Server-suggested wait from a 429 (google.rpc.RetryInfo retryDelay, e.g. '34s')."""
-    details = getattr(e, "details", None)
-    if not isinstance(details, dict):
-        return None
-    for d in details.get("error", {}).get("details", []):
-        if isinstance(d, dict) and "retryDelay" in d:
-            try:
-                return float(str(d["retryDelay"]).rstrip("s"))
-            except ValueError:
-                return None
-    return None
+class ModelGateway:
+    def __init__(self, provider: Provider, state: SharedState, policy: RetryPolicy | None = None):
+        self.provider = provider
+        self.policy = policy or RetryPolicy()
+        self.breaker = CircuitBreaker(state, self.policy)
 
+    # ------------------------------------------------------------------ public
 
-def _try_chain(task, model, chain, system, prompt, schema, tier, errors):
-    now = time.time()
-    ready = [m for m in chain if _cooldown.get(m, 0) <= now]
-    if not ready:
-        return None
-    for m in ready:
-        for attempt in range(3):
-            try:
-                text, tin, tout = _call_gemini(m, system, prompt, schema, tier)
-                if m != model:
-                    log.warning("task %s served by fallback model %s (%s)", task, m, "; ".join(errors[-3:]))
-                return text, tin, tout, m
-            except Exception as e:  # provider SDK errors -> one error type for the graph
-                st, net = _status(e), _is_network_error(e)
-                if st == 429:
-                    # circuit breaker: skip this model until the server-suggested delay passes
-                    _cooldown[m] = time.time() + min(_MAX_RATE_LIMIT_WAIT_S, _retry_delay(e) or 30.0)
-                    errors.append(f"{m}: 429")
-                    break
-                if attempt < 2 and net:
-                    time.sleep(3 * (attempt + 1))
-                    continue
-                if st in _FALLBACK_STATUSES or net:
-                    errors.append(f"{m}: {st or type(e).__name__}")
-                    break
-                raise LLMError(f"gemini call failed for task '{task}' on {m}: {e}") from e
-    return None
-
-
-def _call_with_fallbacks(task, model, system, prompt, schema, tier):
-    """Primary model, then MODEL_FALLBACKS in order. Per model: honour 429 retryDelay (rate limits) and back off
-    on dropped connections before moving on. Returns (text, tokens_in, tokens_out, model_that_answered)."""
-    if settings.llm_provider == "claude":
+    def generate(self, task: str, system: str, prompt: str, schema: dict | None = None, tier: str = "fast",
+                 fallback: Callable[[], Any] | None = None) -> Any:
+        """Parsed JSON when a schema is given, else text. Offline (FakeProvider) returns fallback()."""
+        deadline.check(f"model call '{task}'")
+        if isinstance(self.provider, FakeProvider):
+            return self._offline(task, prompt, fallback)
+        t0 = time.perf_counter()
+        done, model = self.complete(task, system, prompt, schema, tier)
+        span = current_span()
+        if span:
+            span.record_llm(model, done.tokens_in, done.tokens_out, (time.perf_counter() - t0) * 1000)
+        if not schema:
+            return done.text.strip()
         try:
-            text, tin, tout = _call_claude(model, system, prompt, schema)
-        except LLMError:
-            raise
-        except Exception as e:
-            raise LLMError(f"claude call failed for task '{task}': {e}") from e
-        return text, tin, tout, model
-    chain = [model] + [m for m in settings.model_fallbacks if m != model]
-    errors: list[str] = []
-    for round_ in range(3):  # if every model is cooling down / overloaded, wait and try the chain again
-        if round_:
-            soonest = min((_cooldown.get(m, 0) for m in chain), default=0) - time.time()
-            time.sleep(min(_MAX_RATE_LIMIT_WAIT_S, max(10.0 * round_, soonest + 0.5)))
-        result = _try_chain(task, model, chain, system, prompt, schema, tier, errors)
-        if result:
-            return result
-    raise LLMError(f"all models unavailable for task '{task}': {'; '.join(errors[-6:])}")
+            return json.loads(done.text)
+        except json.JSONDecodeError as e:
+            raise LLMError(f"invalid JSON for task '{task}': {done.text[:200]}") from e
 
+    def complete(self, task: str, system: str, prompt: str, schema: dict | None, tier: str) -> tuple[Completion, str]:
+        """The answer and the model that gave it, after walking the fallback chain as often as the policy allows."""
+        primary = self.provider.model_for(tier)
+        chain = [primary] + [m for m in self.provider.fallbacks() if m != primary]
+        errors: list[str] = []
+        for round_ in range(self.policy.rounds):
+            if round_:
+                soonest = min(self.breaker.open_for(m) for m in chain)
+                deadline.sleep(min(self.policy.max_wait_s, max(self.policy.round_backoff_s * round_, soonest + 0.5)),
+                               "an available model")
+            for model in chain:
+                if self.breaker.open_for(model) > 0:
+                    continue
+                done = self._try(task, model, system, prompt, schema, tier, errors)
+                if done:
+                    if model != primary:
+                        log.warning("task %s served by fallback model %s (%s)", task, model, "; ".join(errors[-3:]))
+                    return done, model
+        raise LLMError(f"all models unavailable for task '{task}': {'; '.join(errors[-6:]) or 'cooling down'}")
 
-def generate(task: str, system: str, prompt: str, schema: dict | None = None, tier: str = "fast",
-             fallback: Callable[[], Any] | None = None) -> Any:
-    """Return parsed JSON (if schema) or text. In fake mode returns fallback()."""
-    model = _model_for(tier)
-    span = current_span()
-    t0 = time.perf_counter()
+    # ------------------------------------------------------------------ internals
 
-    if is_fake():
+    def _try(self, task, model, system, prompt, schema, tier, errors) -> Completion | None:
+        """One model, with retries for dropped connections. None = move on to the next model."""
+        for attempt in range(self.policy.network_attempts):
+            deadline.check(f"model call '{task}'")
+            try:
+                return self.provider.complete(model, system, prompt, schema, tier)
+            except LLMError:
+                raise
+            except Exception as e:  # provider SDK errors -> one error type for the graph
+                status, network = status_code(e), is_network_error(e)
+                if status == 429:
+                    wait = self.breaker.trip(model, retry_delay(e))
+                    errors.append(f"{model}: 429 (cooling down {wait:.0f}s)")
+                    return None
+                if network and attempt < self.policy.network_attempts - 1:
+                    deadline.sleep(self.policy.network_backoff_s * (attempt + 1), "a retry after a dropped connection")
+                    continue
+                if status in _UNAVAILABLE or network:
+                    errors.append(f"{model}: {status or type(e).__name__}")
+                    return None
+                raise LLMError(f"{self.provider.name} call failed for task '{task}' on {model}: {e}") from e
+        return None
+
+    def _offline(self, task: str, prompt: str, fallback: Callable[[], Any] | None) -> Any:
         if fallback is None:
             raise LLMError(f"fake provider has no fallback for task '{task}'")
+        assert isinstance(self.provider, FakeProvider)
+        self.provider.simulate()
         out = fallback()
+        span = current_span()
         if span:
             # token counts are estimates; latency 0 so tokens/sec isn't reported for heuristic "generation"
             span.record_llm("fake", len(prompt) // 4, len(json.dumps(out, default=str)) // 4, 0.0)
         return out
 
-    text, tin, tout, model = _call_with_fallbacks(task, model, system, prompt, schema, tier)
 
-    if span:
-        span.record_llm(model, tin, tout, (time.perf_counter() - t0) * 1000)
-    if not schema:
-        return text.strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError as e:
-        raise LLMError(f"invalid JSON for task '{task}': {text[:200]}") from e
+@lru_cache(maxsize=4)
+def _gateway(provider: str, state_backend: str) -> ModelGateway:
+    return ModelGateway(make_provider(provider), shared_state())
+
+
+def default_gateway() -> ModelGateway:
+    """Process-wide gateway for the configured provider."""
+    return _gateway(settings.llm_provider, settings.shared_state)
+
+
+def generate(task: str, system: str, prompt: str, schema: dict | None = None, tier: str = "fast",
+             fallback: Callable[[], Any] | None = None) -> Any:
+    return default_gateway().generate(task, system, prompt, schema, tier, fallback)
+
+
+def is_fake() -> bool:
+    return settings.llm_provider == "fake"
