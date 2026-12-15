@@ -20,7 +20,6 @@ from pydantic import BaseModel, Field
 
 from .. import db, service
 from ..config import settings
-from ..ingest.gcs import engagement_from_object
 from ..ingest.loaders import SUPPORTED
 from ..ingest.pipeline import ingest_path
 from ..llm.gateway import LLMError
@@ -28,6 +27,7 @@ from ..memory import store as memory
 from ..observability.logs import configure_logging, request_id_var
 from ..observability.tracing import percentile
 from ..retrieval.hybrid import Filters, backends, hybrid_search
+from ..storage import engagement_from_object
 from .middleware import RateLimitMiddleware, RequestContextMiddleware
 
 log = logging.getLogger("verity.api")

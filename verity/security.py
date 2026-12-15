@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 # Order matters: more specific patterns first.
 _PATTERNS: list[tuple[str, re.Pattern]] = [
@@ -56,6 +57,38 @@ def redact(text: str) -> tuple[str, list[str]]:
 
         out = pat.sub(_sub, out)
     return out, sorted(findings)
+
+
+# Column names whose whole value is a secret ("password", "db_password", "api key"; not "token_count")
+_SECRET_FIELD = re.compile(r"(?i)(?:^|[_\s-])(password|passwd|pwd|passphrase|secret|token|api[_ ]?key)$")
+
+
+def redact_value(value: Any, findings: set[str], field: str = "") -> Any:
+    """Redact strings anywhere inside a structured value; dates, booleans and ordinary numbers pass through."""
+    if isinstance(value, dict):
+        return {k: redact_value(v, findings, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_value(v, findings, field) for v in value]
+    if value is None or isinstance(value, bool):
+        return value
+    if _SECRET_FIELD.search(field) and value != "":
+        findings.add("password")
+        return "[REDACTED:secret]"
+    if isinstance(value, str):
+        out, found = redact(value)
+        findings.update(found)
+        return out
+    # CSV card numbers arrive as integers; 15+ digits that pass Luhn are treated as cards
+    if isinstance(value, int) and 10**14 <= abs(value) < 10**19 and _luhn_ok(str(abs(value))):
+        findings.add("credit_card")
+        return "[REDACTED:credit_card]"
+    return value
+
+
+def redact_records(rows: list[dict]) -> tuple[list[dict], list[str]]:
+    """Redact every value in structured rows (CSV/JSON), keeping field names and the types of clean values."""
+    findings: set[str] = set()
+    return [{k: redact_value(v, findings, str(k)) for k, v in r.items()} for r in rows], sorted(findings)
 
 
 def is_off_record(text: str) -> bool:

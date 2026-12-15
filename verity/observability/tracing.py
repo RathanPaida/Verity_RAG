@@ -9,6 +9,7 @@ import contextvars
 import os
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -17,6 +18,9 @@ from ..config import PRICES
 
 _current_run: contextvars.ContextVar[Run | None] = contextvars.ContextVar("verity_run", default=None)
 _current_span: contextvars.ContextVar[Span | None] = contextvars.ContextVar("verity_span", default=None)
+# Called with ("start" | "end", span) for every agent node; background jobs use it to publish progress.
+_progress: contextvars.ContextVar[Callable[[str, Span], None] | None] = contextvars.ContextVar(
+    "verity_progress", default=None)
 
 _otel_tracer = None
 if os.getenv("OTEL_EXPORTER") == "gcp":  # optional dependency
@@ -116,6 +120,21 @@ def start_run(question: str, engagement_id: str):
 
 
 @contextmanager
+def report_progress(callback: Callable[[str, Span], None]):
+    token = _progress.set(callback)
+    try:
+        yield
+    finally:
+        _progress.reset(token)
+
+
+def _notify(phase: str, s: Span) -> None:
+    callback = _progress.get()
+    if callback is not None and not s.name.startswith("tool:"):
+        callback(phase, s)
+
+
+@contextmanager
 def span(name: str, **attrs):
     run = _current_run.get()
     parent = _current_span.get()
@@ -123,6 +142,7 @@ def span(name: str, **attrs):
     token = _current_span.set(s)
     otel_cm = _otel_tracer.start_as_current_span(name) if _otel_tracer else None
     otel_span = otel_cm.__enter__() if otel_cm else None
+    _notify("start", s)
     try:
         yield s
     except Exception as e:  # recorded, then re-raised
@@ -133,6 +153,7 @@ def span(name: str, **attrs):
         _current_span.reset(token)
         if run is not None:
             run.spans.append(s)
+        _notify("end", s)
         if otel_cm is not None and otel_span is not None:
             otel_span.set_attribute("llm.tokens_in", s.tokens_in)
             otel_span.set_attribute("llm.tokens_out", s.tokens_out)

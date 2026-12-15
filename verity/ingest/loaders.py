@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
+from ..config import settings
+
 SUPPORTED = {".md", ".markdown", ".txt", ".html", ".htm", ".pdf", ".csv", ".json"}
 _FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n", re.S)
 
@@ -90,7 +92,10 @@ class _HTMLText(HTMLParser):
 def _read_pdf(path: Path) -> str:
     from pypdf import PdfReader
 
-    pages = [p.extract_text() or "" for p in PdfReader(str(path)).pages]
+    reader = PdfReader(str(path))
+    if len(reader.pages) > settings.max_pdf_pages:
+        raise ValueError(f"{path.name} has {len(reader.pages)} pages (limit {settings.max_pdf_pages})")
+    pages = [p.extract_text() or "" for p in reader.pages]
     return "\n\n".join(f"# Page {i}\n\n{t}" for i, t in enumerate(pages, 1))
 
 
